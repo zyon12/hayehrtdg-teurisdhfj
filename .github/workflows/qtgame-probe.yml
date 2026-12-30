@@ -14,10 +14,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm ci
       - name: Probe qtgame state
         env:
           QTGAME_BASE_URL: https://qtgame.fun
           QTGAME_STATE_PATH: ${{ vars.QTGAME_STATE_PATH || '/api/state' }}
           QTGAME_COOKIE: ${{ secrets.QTGAME_COOKIE }}
-        run: npx tsx bot.ts
+        run: npx --yes tsx bot.ts
