@@ -6,7 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       enable_actions:
-        description: 'Enable write actions (resolve finished run & start best job when human.due is false)'
+        description: 'Enable write actions (resolve finished run & start best job)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      ignore_human_due:
+        description: 'Bypass human.due guard for a single manual test run'
         required: false
         default: 'false'
         type: choice
@@ -29,4 +37,7 @@ jobs:
           QTGAME_STATE_PATH: /api/game
           QTGAME_COOKIE: ${{ secrets.QTGAME_COOKIE }}
           QTGAME_ENABLE_ACTIONS: ${{ inputs.enable_actions || vars.QTGAME_ENABLE_ACTIONS || 'false' }}
-        run: npx --yes tsx bot.ts
+          QTGAME_IGNORE_HUMAN_DUE: ${{ inputs.ignore_human_due || vars.QTGAME_IGNORE_HUMAN_DUE || 'false' }}
+        run: |
+          echo "ENABLE_ACTIONS=$QTGAME_ENABLE_ACTIONS IGNORE_HUMAN_DUE=$QTGAME_IGNORE_HUMAN_DUE"
+          npx --yes tsx bot.ts
