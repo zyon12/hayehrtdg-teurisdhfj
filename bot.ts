@@ -6,7 +6,9 @@ const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
 const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS);
 const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE ?? 'false');
 const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE);
-const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '180');
+const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '240');
+const WAIT_BUFFER_SEC = Number(process.env.QTGAME_WAIT_BUFFER_SEC ?? '20');
+const WAIT_AFTER_START = parseBool(process.env.QTGAME_WAIT_AFTER_START ?? 'true');
 const TIMEOUT_MS = 25_000;
 
 function parseBool(value: string | undefined): boolean {
@@ -16,6 +18,13 @@ function parseBool(value: string | undefined): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatDuration(totalSec: number): string {
+  const safe = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}m ${secs}s`;
 }
 
 type JobItem = {
@@ -437,6 +446,15 @@ async function main(): Promise<void> {
     throw new Error('Missing QTGAME_COOKIE environment variable.');
   }
 
+  console.log('[QtGame:Config]', {
+    enableActions: ENABLE_ACTIONS,
+    enableComplete: ENABLE_COMPLETE,
+    ignoreHumanDue: IGNORE_HUMAN_DUE,
+    maxWaitSec: MAX_WAIT_SEC,
+    waitBufferSec: WAIT_BUFFER_SEC,
+    waitAfterStart: WAIT_AFTER_START,
+  });
+
   let state = await fetchGameState();
   logState(state);
 
@@ -453,18 +471,29 @@ async function main(): Promise<void> {
   let run = state.game?.run;
   let timeLeftSec = getTimeLeftSec(state);
 
-  // Tunggu waktu loading/run selesai (00:00) sebelum mulai resolve/pertarungan
+  if (run?.id !== undefined && !run.resolved && timeLeftSec === 0 && run.job?.title) {
+    const matchedJob = (state.jobs ?? []).find((j) => j.title === run?.job?.title);
+    const jobSec = matchedJob?.costSeconds ?? matchedJob?.seconds ?? 0;
+    if (jobSec > 0) timeLeftSec = jobSec;
+  }
+
+  // Tunggu run aktif selesai + buffer sebelum resolve
   if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
-    if (timeLeftSec > MAX_WAIT_SEC) {
+    const safeBuffer = Math.max(0, WAIT_BUFFER_SEC);
+    const totalWaitSec = timeLeftSec + safeBuffer;
+
+    console.log(
+      `[QtGame:WaitPlan] phase=pre-resolve runId=${run.id} mission=${timeLeftSec}s buffer=${safeBuffer}s total=${totalWaitSec}s (${formatDuration(totalWaitSec)}) maxWait=${MAX_WAIT_SEC}s`,
+    );
+
+    if (totalWaitSec > MAX_WAIT_SEC) {
       console.log(
-        `[QtGame:Actions] Run id=${run.id} still has ${timeLeftSec}s left (> MAX_WAIT_SEC=${MAX_WAIT_SEC}s). Exiting.`,
+        `[QtGame:Actions] Run id=${run.id} needs ${formatDuration(totalWaitSec)} (> MAX_WAIT_SEC=${MAX_WAIT_SEC}s). Exiting.`,
       );
       return;
     }
 
-    const waitMs = (timeLeftSec + 5) * 1000;
-    console.log(`[QtGame:Actions] Waiting ${timeLeftSec + 5}s for run id=${run.id} to finish...`);
-    await sleep(waitMs);
+    await sleep(totalWaitSec * 1000);
 
     state = await fetchGameState();
     logState(state);
@@ -472,7 +501,7 @@ async function main(): Promise<void> {
     timeLeftSec = getTimeLeftSec(state);
 
     if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
-      await sleep(Math.min(timeLeftSec, 10) * 1000);
+      await sleep(Math.min(timeLeftSec + 5, 15) * 1000);
       state = await fetchGameState();
       logState(state);
       run = state.game?.run;
@@ -480,7 +509,7 @@ async function main(): Promise<void> {
     }
   }
 
-  // 1. Resolve (pertarungan/hasil) setelah waktu habis
+  // 1. Resolve setelah waktu habis
   if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
     if (!state.world?.me || typeof state.version !== 'number') {
       throw new Error('Missing hero or version for resolve.');
@@ -559,8 +588,9 @@ async function main(): Promise<void> {
     state.world?.me &&
     typeof state.version === 'number'
   ) {
+    const pickedJob = jobs[slot];
     console.log(
-      `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${jobs[slot]?.title ?? 'unknown'}) reason=${picked.reason}...`,
+      `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${pickedJob?.title ?? 'unknown'}) reason=${picked.reason}...`,
     );
     const startRes = (await postGameAction(state.world.me, state.version, {
       type: 'start',
@@ -574,6 +604,58 @@ async function main(): Promise<void> {
       resolved: startRes?.game?.run?.resolved,
       wins: startRes?.game?.wins,
     });
+
+    if (!WAIT_AFTER_START) return;
+
+    const startedRun = startRes?.game?.run;
+    let missionSec = getTimeLeftSec(startRes);
+    if (missionSec === 0) {
+      missionSec = pickedJob?.costSeconds ?? pickedJob?.seconds ?? 0;
+    }
+    if (missionSec <= 0) return;
+
+    const safeBuffer = Math.max(0, WAIT_BUFFER_SEC);
+    const totalWaitSec = missionSec + safeBuffer;
+
+    console.log(
+      `[QtGame:WaitPlan] phase=post-start runId=${startedRun?.id ?? 'unknown'} mission=${missionSec}s buffer=${safeBuffer}s total=${totalWaitSec}s (${formatDuration(totalWaitSec)}) maxWait=${MAX_WAIT_SEC}s`,
+    );
+
+    if (totalWaitSec > MAX_WAIT_SEC) {
+      console.log(
+        `[QtGame:PostStartWaitSkipped] need=${formatDuration(totalWaitSec)} > MAX_WAIT_SEC=${MAX_WAIT_SEC}s.`,
+      );
+      return;
+    }
+
+    await sleep(totalWaitSec * 1000);
+
+    state = await fetchGameState();
+    logState(state);
+
+    const postRun = state.game?.run;
+    const postTimeLeft = getTimeLeftSec(state);
+    if (
+      postRun?.id !== undefined &&
+      !postRun.resolved &&
+      postTimeLeft === 0 &&
+      state.world?.me &&
+      typeof state.version === 'number'
+    ) {
+      await resolveWithRetry(state.world.me, state.version, postRun.id);
+      state = await fetchGameState();
+      logState(state);
+
+      if (
+        (state.jobs ?? []).length === 0 &&
+        state.world?.me &&
+        typeof state.version === 'number'
+      ) {
+        await tryCompleteRun(state.world.me, state.version, postRun.id);
+        state = await fetchGameState();
+        logState(state);
+      }
+    }
     return;
   }
 
