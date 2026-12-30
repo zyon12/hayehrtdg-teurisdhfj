@@ -352,6 +352,34 @@ function canProceedWithHumanFlag(state: GameStateResponse): boolean {
   return false;
 }
 
+async function tryCompleteRun(
+  hero: string,
+  version: number,
+  runId: number,
+): Promise<number> {
+  try {
+    console.log(`[QtGame:Action] Completing (return) run id=${runId}...`);
+    const completeRes = (await postGameAction(hero, version, {
+      type: 'complete',
+      id: runId,
+    })) as GameStateResponse;
+
+    console.log('[QtGame:CompleteResult]', {
+      version: completeRes?.version,
+      jobsCount: completeRes?.jobs?.length ?? 0,
+      runId: completeRes?.game?.run?.id ?? null,
+    });
+
+    return typeof completeRes?.version === 'number' ? completeRes.version : version + 1;
+  } catch (err) {
+    console.warn(
+      '[QtGame:CompleteSkipped]',
+      err instanceof Error ? err.message : String(err),
+    );
+    return version;
+  }
+}
+
 async function main(): Promise<void> {
   if (!COOKIE) {
     throw new Error('Missing QTGAME_COOKIE environment variable.');
@@ -391,30 +419,51 @@ async function main(): Promise<void> {
     timeLeftSec = getTimeLeftSec(state);
   }
 
-  // 1. Resolve run yang sudah selesai lalu refresh state agar jobs terbaru terbaca
+  // 1. Resolve run yang sudah selesai lalu Complete (Return) untuk membuka jobs baru
   if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
     if (!state.world?.me || typeof state.version !== 'number') {
       throw new Error('Missing hero or version for resolve.');
     }
+
     console.log(`[QtGame:Action] Resolving run id=${run.id}...`);
-    const resolveRes = await postGameAction(state.world.me, state.version, {
+    const resolveRes = (await postGameAction(state.world.me, state.version, {
       type: 'resolve',
       id: run.id,
-    });
+    })) as GameStateResponse;
+
     console.log('[QtGame:ResolveResult]', {
-      version: (resolveRes as GameStateResponse)?.version,
-      wins: (resolveRes as GameStateResponse)?.game?.wins,
-      xp: (resolveRes as GameStateResponse)?.game?.xp,
-      gold: (resolveRes as GameStateResponse)?.game?.gold,
+      version: resolveRes?.version,
+      wins: resolveRes?.game?.wins,
+      xp: resolveRes?.game?.xp,
+      gold: resolveRes?.game?.gold,
     });
+
+    const versionAfterResolve =
+      typeof resolveRes?.version === 'number' ? resolveRes.version : state.version + 1;
+
+    await tryCompleteRun(state.world.me, versionAfterResolve, run.id);
 
     state = await fetchGameState();
     logState(state);
 
     if (!canProceedWithHumanFlag(state)) {
-      console.log('[QtGame:Actions] Stopped after resolve because human.due is true.');
+      console.log('[QtGame:Actions] Stopped after resolve/complete because human.due is true.');
       return;
     }
+  } else if (run?.id !== undefined && run.resolved && (state.jobs ?? []).length === 0) {
+    // Kasus run sudah resolved di state awal, tapi belum di-complete / jobs masih kosong
+    if (state.world?.me && typeof state.version === 'number') {
+      await tryCompleteRun(state.world.me, state.version, run.id);
+      state = await fetchGameState();
+      logState(state);
+    }
+  }
+
+  // Retry singkat kalau jobs masih kosong tepat setelah refresh
+  if ((state.jobs ?? []).length === 0) {
+    await sleep(3000);
+    state = await fetchGameState();
+    logState(state);
   }
 
   // 2. Start job terbaik jika tidak ada run aktif (atau sudah resolved)
@@ -439,16 +488,17 @@ async function main(): Promise<void> {
     console.log(
       `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${jobs[slot]?.title ?? 'unknown'}) reason=${picked.reason}...`,
     );
-    const startRes = await postGameAction(state.world.me, state.version, {
+    const startRes = (await postGameAction(state.world.me, state.version, {
       type: 'start',
       slot,
       set: jobSet,
-    });
+    })) as GameStateResponse;
+
     console.log('[QtGame:StartResult]', {
-      version: (startRes as GameStateResponse)?.version,
-      runId: (startRes as GameStateResponse)?.game?.run?.id,
-      resolved: (startRes as GameStateResponse)?.game?.run?.resolved,
-      wins: (startRes as GameStateResponse)?.game?.wins,
+      version: startRes?.version,
+      runId: startRes?.game?.run?.id,
+      resolved: startRes?.game?.run?.resolved,
+      wins: startRes?.game?.wins,
     });
     return;
   }
