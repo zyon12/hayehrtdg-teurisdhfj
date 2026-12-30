@@ -3,15 +3,27 @@ const COOKIE = process.env.QTGAME_COOKIE;
 const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game/state').trim();
 const TIMEOUT_MS = 25_000;
 
-type ProbeCase = {
-  name: string;
-  headers: Record<string, string>;
-  body?: string;
-};
+const KEYS = ['action', 'type', 'command', 'cmd', 'endpoint', 'route', 'op', 'method'];
+const VALUES = [
+  'get_state',
+  'getState',
+  'fetch_state',
+  'load',
+  'sync',
+  'init',
+  'bootstrap',
+  'status',
+  'info',
+  'me',
+  'snapshot',
+  'tavern',
+  'game',
+];
 
-function baseHeaders(): Record<string, string> {
+function buildHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'Content-Type': 'application/json',
     Origin: BASE_URL,
     Referer: `${BASE_URL}/`,
   };
@@ -19,48 +31,30 @@ function baseHeaders(): Record<string, string> {
   return headers;
 }
 
-const CASES: ProbeCase[] = [
-  { name: 'json-empty-obj', headers: { 'Content-Type': 'application/json' }, body: '{}' },
-  { name: 'no-body', headers: {} },
-  { name: 'empty-text', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, body: '' },
-  { name: 'form-empty', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: '' },
-  { name: 'action-state', headers: { 'Content-Type': 'application/json' }, body: '{"action":"state"}' },
-  { name: 'type-state', headers: { 'Content-Type': 'application/json' }, body: '{"type":"state"}' },
-  { name: 'op-get', headers: { 'Content-Type': 'application/json' }, body: '{"op":"get"}' },
-  { name: 'include-all', headers: { 'Content-Type': 'application/json' }, body: '{"include":"all"}' },
-];
-
 async function main(): Promise<void> {
   const normalized = STATE_PATH.startsWith('/') ? STATE_PATH : `/${STATE_PATH}`;
   const url = `${BASE_URL}${normalized}`;
   console.log(`[Probe:Start] Target: ${url}`);
 
-  for (const c of CASES) {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { ...baseHeaders(), ...c.headers },
-      ...(c.body !== undefined ? { body: c.body } : {}),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
+  for (const key of KEYS) {
+    for (const val of VALUES) {
+      const payload = JSON.stringify({ [key]: val });
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: buildHeaders(),
+        body: payload,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
 
-    const text = await res.text();
-    console.log(`[Probe] ${c.name} -> ${res.status} | ${text.slice(0, 220)}`);
-
-    if (res.ok) {
-      try {
-        const json = JSON.parse(text) as Record<string, unknown>;
-        const root =
-          json.state && typeof json.state === 'object'
-            ? (json.state as Record<string, unknown>)
-            : json;
-        console.log('[Probe:Keys]', Object.keys(root));
-      } catch {
-        console.log('[Probe:Raw]', text.slice(0, 400));
+      const text = await res.text();
+      if (res.status !== 404 && res.status !== 400) {
+        console.log(`[Probe:HIT] ${payload} -> ${res.status} | ${text.slice(0, 400)}`);
+        if (res.ok) return;
       }
-      return;
     }
   }
 
+  console.log('[Probe:Done] Semua kombinasi key/value mengembalikan 400/404.');
   process.exitCode = 1;
 }
 
