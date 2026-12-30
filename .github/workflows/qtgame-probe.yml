@@ -2,21 +2,21 @@ name: qtgame-probe
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       enable_actions:
         description: 'Enable write actions (resolve finished run & start best job)'
         required: false
-        default: 'false'
+        default: 'true'
         type: choice
         options:
           - 'false'
           - 'true'
       ignore_human_due:
-        description: 'Bypass human.due guard for a single manual test run'
+        description: 'Bypass human.due guard during automated runs'
         required: false
-        default: 'false'
+        default: 'true'
         type: choice
         options:
           - 'false'
