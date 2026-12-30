@@ -17,5 +17,6 @@ jobs:
       - name: Probe qtgame state
         env:
           QTGAME_BASE_URL: https://qtgame.fun
+          QTGAME_STATE_PATH: /api/game
           QTGAME_COOKIE: ${{ secrets.QTGAME_COOKIE }}
         run: npx --yes tsx bot.ts
