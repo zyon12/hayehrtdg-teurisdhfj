@@ -239,7 +239,6 @@ function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
     return { idx, job, dur, goldValue, goldPerSec };
   });
 
-  // 1. Prioritas utama: hadiah gear/equipment
   let bestGear: (typeof scored)[number] | null = null;
   let bestGearReason = '';
 
@@ -264,7 +263,6 @@ function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
     };
   }
 
-  // 2. Fallback tanpa gear: klasifikasikan berdasarkan gold (low / medium / high)
   const sortedByGold = [...scored].sort((a, b) => a.goldValue - b.goldValue);
   const minGold = sortedByGold[0].goldValue;
   const maxGold = sortedByGold[sortedByGold.length - 1].goldValue;
@@ -352,11 +350,7 @@ function canProceedWithHumanFlag(state: GameStateResponse): boolean {
   return false;
 }
 
-async function tryCompleteRun(
-  hero: string,
-  version: number,
-  runId: number,
-): Promise<number> {
+async function tryCompleteRun(hero: string, version: number, runId: number): Promise<number> {
   try {
     console.log(`[QtGame:Action] Completing (return) run id=${runId}...`);
     const completeRes = (await postGameAction(hero, version, {
@@ -372,10 +366,7 @@ async function tryCompleteRun(
 
     return typeof completeRes?.version === 'number' ? completeRes.version : version + 1;
   } catch (err) {
-    console.warn(
-      '[QtGame:CompleteSkipped]',
-      err instanceof Error ? err.message : String(err),
-    );
+    console.warn('[QtGame:CompleteSkipped]', err instanceof Error ? err.message : String(err));
     return version;
   }
 }
@@ -389,4 +380,138 @@ async function main(): Promise<void> {
   logState(state);
 
   if (!ENABLE_ACTIONS) {
-    console.log('[QtGame:Actions] Disabled (
+    console.log('[QtGame:Actions] Disabled (set QTGAME_ENABLE_ACTIONS=true to enable).');
+    return;
+  }
+
+  if (!canProceedWithHumanFlag(state)) {
+    console.log('[QtGame:Actions] Skipped because human.due is true.');
+    return;
+  }
+
+  let run = state.game?.run;
+  let timeLeftSec = getTimeLeftSec(state);
+
+  if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
+    if (timeLeftSec > MAX_WAIT_SEC) {
+      console.log(
+        `[QtGame:Actions] Run id=${run.id} still has ${timeLeftSec}s left (> MAX_WAIT_SEC=${MAX_WAIT_SEC}s). Exiting.`,
+      );
+      return;
+    }
+
+    const waitMs = (timeLeftSec + 5) * 1000;
+    console.log(`[QtGame:Actions] Waiting ${timeLeftSec + 5}s for run id=${run.id} to finish...`);
+    await sleep(waitMs);
+
+    state = await fetchGameState();
+    logState(state);
+    run = state.game?.run;
+    timeLeftSec = getTimeLeftSec(state);
+  }
+
+  if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
+    if (!state.world?.me || typeof state.version !== 'number') {
+      throw new Error('Missing hero or version for resolve.');
+    }
+
+    console.log(`[QtGame:Action] Resolving run id=${run.id}...`);
+    const resolveRes = (await postGameAction(state.world.me, state.version, {
+      type: 'resolve',
+      id: run.id,
+    })) as GameStateResponse;
+
+    console.log('[QtGame:ResolveResult]', {
+      version: resolveRes?.version,
+      wins: resolveRes?.game?.wins,
+      xp: resolveRes?.game?.xp,
+      gold: resolveRes?.game?.gold,
+    });
+
+    const versionAfterResolve =
+      typeof resolveRes?.version === 'number' ? resolveRes.version : state.version + 1;
+
+    state = await fetchGameState();
+    logState(state);
+
+    if (!canProceedWithHumanFlag(state)) {
+      console.log('[QtGame:Actions] Stopped after resolve because human.due is true.');
+      return;
+    }
+
+    const afterResolveRun = state.game?.run;
+    const afterResolveTimeLeft = getTimeLeftSec(state);
+    if (
+      afterResolveRun?.id !== undefined &&
+      afterResolveRun.resolved &&
+      afterResolveTimeLeft === 0 &&
+      (state.jobs ?? []).length === 0
+    ) {
+      const versionToUse =
+        typeof state.version === 'number' ? state.version : versionAfterResolve;
+      await tryCompleteRun(state.world.me, versionToUse, afterResolveRun.id);
+      state = await fetchGameState();
+      logState(state);
+    }
+  } else if (
+    run?.id !== undefined &&
+    run.resolved &&
+    timeLeftSec === 0 &&
+    (state.jobs ?? []).length === 0
+  ) {
+    if (state.world?.me && typeof state.version === 'number') {
+      await tryCompleteRun(state.world.me, state.version, run.id);
+      state = await fetchGameState();
+      logState(state);
+    }
+  }
+
+  if ((state.jobs ?? []).length === 0) {
+    await sleep(3000);
+    state = await fetchGameState();
+    logState(state);
+  }
+
+  const latestRun = state.game?.run;
+  const canStartJob = !latestRun || Boolean(latestRun.resolved);
+  if (!canStartJob) {
+    console.log('[QtGame:Actions] Active run still in progress.');
+    return;
+  }
+
+  const jobs = state.jobs ?? [];
+  const picked = pickBestJobSlot(jobs);
+  const slot = picked.slot;
+  const jobSet = typeof state.game?.jobs === 'number' ? state.game.jobs : latestRun?.id;
+
+  if (
+    slot >= 0 &&
+    typeof jobSet === 'number' &&
+    state.world?.me &&
+    typeof state.version === 'number'
+  ) {
+    console.log(
+      `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${jobs[slot]?.title ?? 'unknown'}) reason=${picked.reason}...`,
+    );
+    const startRes = (await postGameAction(state.world.me, state.version, {
+      type: 'start',
+      slot,
+      set: jobSet,
+    })) as GameStateResponse;
+
+    console.log('[QtGame:StartResult]', {
+      version: startRes?.version,
+      runId: startRes?.game?.run?.id,
+      resolved: startRes?.game?.run?.resolved,
+      wins: startRes?.game?.wins,
+    });
+    return;
+  }
+
+  console.log('[QtGame:Actions] No pending actions.');
+}
+
+void main().catch((err) => {
+  console.error('[QtGame:Error]', err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});
