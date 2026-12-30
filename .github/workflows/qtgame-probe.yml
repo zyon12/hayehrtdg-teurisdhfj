@@ -1,0 +1,23 @@
+name: qtgame-probe
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - name: Probe qtgame state
+        env:
+          QTGAME_BASE_URL: https://qtgame.fun
+          QTGAME_STATE_PATH: ${{ vars.QTGAME_STATE_PATH || '/api/state' }}
+          QTGAME_COOKIE: ${{ secrets.QTGAME_COOKIE }}
+        run: npx tsx bot.ts
