@@ -1,6 +1,6 @@
 const BASE_URL = (process.env.QTGAME_BASE_URL ?? 'https://qtgame.fun').replace(/\/+$/, '');
 const COOKIE = process.env.QTGAME_COOKIE;
-const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game/state').trim();
+const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
 const TIMEOUT_MS = 25_000;
 
 type GameStateResponse = {
@@ -34,9 +34,7 @@ type GameStateResponse = {
 function buildHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'Content-Type': 'application/json',
-    Origin: BASE_URL,
-    Referer: `${BASE_URL}/`,
+    'User-Agent': 'Mozilla/5.0',
   };
   if (COOKIE) headers.Cookie = COOKIE;
   return headers;
@@ -47,15 +45,14 @@ async function fetchGameState(): Promise<GameStateResponse> {
   const url = `${BASE_URL}${normalized}`;
 
   const res = await fetch(url, {
-    method: 'POST',
+    method: 'GET',
     headers: buildHeaders(),
-    body: JSON.stringify({}),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
 
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`POST ${normalized} -> ${res.status}: ${text.slice(0, 300)}`);
+    throw new Error(`GET ${normalized} -> ${res.status}: ${text.slice(0, 300)}`);
   }
 
   return JSON.parse(text) as GameStateResponse;
