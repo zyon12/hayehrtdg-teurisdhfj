@@ -9,6 +9,8 @@ const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE);
 const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '240');
 const WAIT_BUFFER_SEC = Number(process.env.QTGAME_WAIT_BUFFER_SEC ?? '20');
 const WAIT_AFTER_START = parseBool(process.env.QTGAME_WAIT_AFTER_START ?? 'true');
+const JOB_POLL_ATTEMPTS = Number(process.env.QTGAME_JOB_POLL_ATTEMPTS ?? '4');
+const JOB_POLL_INTERVAL_MS = Number(process.env.QTGAME_JOB_POLL_INTERVAL_MS ?? '4000');
 const TIMEOUT_MS = 25_000;
 
 function parseBool(value: string | undefined): boolean {
@@ -379,6 +381,24 @@ function canProceedWithHumanFlag(state: GameStateResponse): boolean {
   return false;
 }
 
+async function pollJobsAfterResolve(initialState: GameStateResponse): Promise<GameStateResponse> {
+  let state = initialState;
+  const attempts = Math.max(0, JOB_POLL_ATTEMPTS);
+  const intervalMs = Math.max(1000, JOB_POLL_INTERVAL_MS);
+
+  for (let i = 1; i <= attempts; i++) {
+    if ((state.jobs ?? []).length > 0) return state;
+    console.log(
+      `[QtGame:JobPoll] Waiting ${intervalMs}ms for new jobs without return (attempt ${i}/${attempts})...`,
+    );
+    await sleep(intervalMs);
+    state = await fetchGameState();
+    logState(state);
+  }
+
+  return state;
+}
+
 async function tryCompleteRun(hero: string, version: number, runId: number): Promise<number> {
   if (!ENABLE_COMPLETE) {
     console.log(`[QtGame:CompleteDisabled] Skipping complete (return) for run id=${runId}.`);
@@ -441,6 +461,23 @@ async function resolveWithRetry(
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
+async function handlePostResolveJobs(
+  state: GameStateResponse,
+  runId: number,
+  fallbackVersion: number,
+): Promise<GameStateResponse> {
+  let current = await pollJobsAfterResolve(state);
+
+  if ((current.jobs ?? []).length === 0 && current.world?.me) {
+    const versionToUse = typeof current.version === 'number' ? current.version : fallbackVersion;
+    await tryCompleteRun(current.world.me, versionToUse, runId);
+    current = await fetchGameState();
+    logState(current);
+  }
+
+  return current;
+}
+
 async function main(): Promise<void> {
   if (!COOKIE) {
     throw new Error('Missing QTGAME_COOKIE environment variable.');
@@ -453,6 +490,8 @@ async function main(): Promise<void> {
     maxWaitSec: MAX_WAIT_SEC,
     waitBufferSec: WAIT_BUFFER_SEC,
     waitAfterStart: WAIT_AFTER_START,
+    jobPollAttempts: JOB_POLL_ATTEMPTS,
+    jobPollIntervalMs: JOB_POLL_INTERVAL_MS,
   });
 
   let state = await fetchGameState();
@@ -529,26 +568,9 @@ async function main(): Promise<void> {
 
     const afterResolveRun = state.game?.run;
     const afterResolveTimeLeft = getTimeLeftSec(state);
-    const jobsCount = (state.jobs ?? []).length;
 
-    if (
-      afterResolveRun?.id !== undefined &&
-      afterResolveRun.resolved &&
-      afterResolveTimeLeft === 0 &&
-      jobsCount === 0
-    ) {
-      const versionToUse =
-        typeof state.version === 'number' ? state.version : versionAfterResolve;
-      await tryCompleteRun(state.world.me, versionToUse, afterResolveRun.id);
-      state = await fetchGameState();
-      logState(state);
-    } else {
-      console.log('[QtGame:CompleteNotNeeded]', {
-        runId: afterResolveRun?.id ?? null,
-        resolved: Boolean(afterResolveRun?.resolved),
-        timeLeftSec: afterResolveTimeLeft,
-        jobsCount,
-      });
+    if (afterResolveRun?.id !== undefined && afterResolveRun.resolved && afterResolveTimeLeft === 0) {
+      state = await handlePostResolveJobs(state, afterResolveRun.id, versionAfterResolve);
     }
   } else if (
     run?.id !== undefined &&
@@ -556,17 +578,7 @@ async function main(): Promise<void> {
     timeLeftSec === 0 &&
     (state.jobs ?? []).length === 0
   ) {
-    if (state.world?.me && typeof state.version === 'number') {
-      await tryCompleteRun(state.world.me, state.version, run.id);
-      state = await fetchGameState();
-      logState(state);
-    }
-  }
-
-  if ((state.jobs ?? []).length === 0) {
-    await sleep(3000);
-    state = await fetchGameState();
-    logState(state);
+    state = await handlePostResolveJobs(state, run.id, state.version ?? 0);
   }
 
   // 2. Start job terbaik jika tidak ada run aktif (atau sudah resolved)
@@ -642,19 +654,14 @@ async function main(): Promise<void> {
       state.world?.me &&
       typeof state.version === 'number'
     ) {
-      await resolveWithRetry(state.world.me, state.version, postRun.id);
+      const resolveRes = await resolveWithRetry(state.world.me, state.version, postRun.id);
+      const versionAfterResolve =
+        typeof resolveRes?.version === 'number' ? resolveRes.version : state.version + 1;
+
       state = await fetchGameState();
       logState(state);
 
-      if (
-        (state.jobs ?? []).length === 0 &&
-        state.world?.me &&
-        typeof state.version === 'number'
-      ) {
-        await tryCompleteRun(state.world.me, state.version, postRun.id);
-        state = await fetchGameState();
-        logState(state);
-      }
+      await handlePostResolveJobs(state, postRun.id, versionAfterResolve);
     }
     return;
   }
