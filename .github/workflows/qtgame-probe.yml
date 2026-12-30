@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       enable_actions:
-        description: 'Enable write actions (e.g. resolve finished run when human.due is false)'
+        description: 'Enable write actions (resolve finished run & start best job when human.due is false)'
         required: false
         default: 'false'
         type: choice
