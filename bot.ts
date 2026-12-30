@@ -9,7 +9,7 @@ const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE);
 const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '240');
 const WAIT_BUFFER_SEC = Number(process.env.QTGAME_WAIT_BUFFER_SEC ?? '20');
 const WAIT_AFTER_START = parseBool(process.env.QTGAME_WAIT_AFTER_START ?? 'true');
-const JOB_POLL_ATTEMPTS = Number(process.env.QTGAME_JOB_POLL_ATTEMPTS ?? '4');
+const JOB_POLL_ATTEMPTS = Number(process.env.QTGAME_JOB_POLL_ATTEMPTS ?? '3');
 const JOB_POLL_INTERVAL_MS = Number(process.env.QTGAME_JOB_POLL_INTERVAL_MS ?? '4000');
 const TIMEOUT_MS = 25_000;
 
@@ -336,6 +336,15 @@ function getTimeLeftSec(state: GameStateResponse): number {
   return Math.max(0, Math.ceil((endMs - nowMs) / 1000));
 }
 
+function isRunTrulyDone(state: GameStateResponse, expectedRunId?: number): boolean {
+  const run = state.game?.run;
+  if (!run || run.id === undefined) return false;
+  if (expectedRunId !== undefined && run.id !== expectedRunId) return false;
+  if (!run.resolved) return false;
+  if (getTimeLeftSec(state) > 0) return false;
+  return true;
+}
+
 function logState(state: GameStateResponse): void {
   const g = state.game ?? {};
   const w = state.world ?? {};
@@ -399,15 +408,29 @@ async function pollJobsAfterResolve(initialState: GameStateResponse): Promise<Ga
   return state;
 }
 
-async function tryCompleteRun(hero: string, version: number, runId: number): Promise<number> {
+async function tryCompleteRun(
+  state: GameStateResponse,
+  runId: number,
+  fallbackVersion: number,
+): Promise<number> {
+  const hero = state.world?.me;
+  const currentVersion = typeof state.version === 'number' ? state.version : fallbackVersion;
+
   if (!ENABLE_COMPLETE) {
     console.log(`[QtGame:CompleteDisabled] Skipping complete (return) for run id=${runId}.`);
-    return version;
+    return currentVersion;
+  }
+
+  if (!hero || !isRunTrulyDone(state, runId)) {
+    console.log(
+      `[QtGame:CompleteBlocked] Run id=${runId} is not truly done (still active or unresolved).`,
+    );
+    return currentVersion;
   }
 
   try {
     console.log(`[QtGame:Action] Completing (return) run id=${runId}...`);
-    const completeRes = (await postGameAction(hero, version, {
+    const completeRes = (await postGameAction(hero, currentVersion, {
       type: 'complete',
       id: runId,
     })) as GameStateResponse;
@@ -418,10 +441,10 @@ async function tryCompleteRun(hero: string, version: number, runId: number): Pro
       runId: completeRes?.game?.run?.id ?? null,
     });
 
-    return typeof completeRes?.version === 'number' ? completeRes.version : version + 1;
+    return typeof completeRes?.version === 'number' ? completeRes.version : currentVersion + 1;
   } catch (err) {
     console.warn('[QtGame:CompleteSkipped]', err instanceof Error ? err.message : String(err));
-    return version;
+    return currentVersion;
   }
 }
 
@@ -468,9 +491,8 @@ async function handlePostResolveJobs(
 ): Promise<GameStateResponse> {
   let current = await pollJobsAfterResolve(state);
 
-  if ((current.jobs ?? []).length === 0 && current.world?.me) {
-    const versionToUse = typeof current.version === 'number' ? current.version : fallbackVersion;
-    await tryCompleteRun(current.world.me, versionToUse, runId);
+  if (isRunTrulyDone(current, runId) && (current.jobs ?? []).length === 0) {
+    await tryCompleteRun(current, runId, fallbackVersion);
     current = await fetchGameState();
     logState(current);
   }
@@ -516,7 +538,7 @@ async function main(): Promise<void> {
     if (jobSec > 0) timeLeftSec = jobSec;
   }
 
-  // Tunggu run aktif selesai + buffer sebelum resolve
+  // Tunggu run aktif selesai + buffer sebelum resolve (tidak pernah return di tengah loading)
   if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
     const safeBuffer = Math.max(0, WAIT_BUFFER_SEC);
     const totalWaitSec = timeLeftSec + safeBuffer;
@@ -548,7 +570,7 @@ async function main(): Promise<void> {
     }
   }
 
-  // 1. Resolve setelah waktu habis
+  // 1. Resolve jika belum resolved & waktu habis
   if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
     if (!state.world?.me || typeof state.version !== 'number') {
       throw new Error('Missing hero or version for resolve.');
@@ -567,15 +589,12 @@ async function main(): Promise<void> {
     }
 
     const afterResolveRun = state.game?.run;
-    const afterResolveTimeLeft = getTimeLeftSec(state);
-
-    if (afterResolveRun?.id !== undefined && afterResolveRun.resolved && afterResolveTimeLeft === 0) {
+    if (afterResolveRun?.id !== undefined && isRunTrulyDone(state, afterResolveRun.id)) {
       state = await handlePostResolveJobs(state, afterResolveRun.id, versionAfterResolve);
     }
   } else if (
     run?.id !== undefined &&
-    run.resolved &&
-    timeLeftSec === 0 &&
+    isRunTrulyDone(state, run.id) &&
     (state.jobs ?? []).length === 0
   ) {
     state = await handlePostResolveJobs(state, run.id, state.version ?? 0);
@@ -664,13 +683,10 @@ async function main(): Promise<void> {
       await handlePostResolveJobs(state, postRun.id, versionAfterResolve);
     } else if (
       postRun?.id !== undefined &&
-      postRun.resolved &&
-      postTimeLeft === 0 &&
-      (state.jobs ?? []).length === 0 &&
-      state.world?.me &&
-      typeof state.version === 'number'
+      isRunTrulyDone(state, postRun.id) &&
+      (state.jobs ?? []).length === 0
     ) {
-      await handlePostResolveJobs(state, postRun.id, state.version);
+      await handlePostResolveJobs(state, postRun.id, state.version ?? 0);
     }
     return;
   }
