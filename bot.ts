@@ -3,9 +3,19 @@ import { randomUUID } from 'node:crypto';
 const BASE_URL = (process.env.QTGAME_BASE_URL ?? 'https://qtgame.fun').replace(/\/+$/, '');
 const COOKIE = process.env.QTGAME_COOKIE;
 const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
-const ENABLE_ACTIONS = process.env.QTGAME_ENABLE_ACTIONS === 'true';
-const IGNORE_HUMAN_DUE = process.env.QTGAME_IGNORE_HUMAN_DUE === 'true';
+const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS);
+const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE);
+const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '180');
 const TIMEOUT_MS = 25_000;
+
+function parseBool(value: string | undefined): boolean {
+  if (!value) return false;
+  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 type JobItem = {
   title?: string;
@@ -13,7 +23,18 @@ type JobItem = {
   costSeconds?: number;
   xp?: number;
   gold?: number;
+  goldReward?: number;
+  reward?: unknown;
+  rewards?: unknown;
+  loot?: unknown;
+  drops?: unknown;
+  gear?: unknown;
+  item?: unknown;
+  items?: unknown;
+  slots?: unknown;
 };
+
+type JobTier = 'low' | 'medium' | 'high';
 
 type GameStateResponse = {
   version?: number;
@@ -28,9 +49,11 @@ type GameStateResponse = {
     tokens?: number;
     wins?: number;
     jobs?: number;
+    xp?: number;
     cup?: { readyAt?: number };
     run?: {
       id?: number;
+      start?: number;
       end?: number;
       resolved?: boolean;
       job?: { title?: string };
@@ -49,6 +72,41 @@ type GameActionPayload = {
   request: string;
   action: Record<string, unknown>;
 };
+
+const GEAR_KEYWORDS = [
+  'armor',
+  'weapon',
+  'sword',
+  'bow',
+  'staff',
+  'dagger',
+  'axe',
+  'shield',
+  'helm',
+  'helmet',
+  'hood',
+  'robe',
+  'robes',
+  'chest',
+  'boots',
+  'feet',
+  'gloves',
+  'grips',
+  'hands',
+  'belt',
+  'waist',
+  'ring',
+  'amulet',
+  'gear',
+  'equip',
+  'equipment',
+  'senjata',
+  'zirah',
+  'baju',
+  'sepatu',
+  'sarung',
+  'sabuk',
+];
 
 function buildHeaders(withJsonBody = false): Record<string, string> {
   const headers: Record<string, string> = {
@@ -105,22 +163,150 @@ async function postGameAction(
   }
 }
 
-function pickBestJobSlot(jobs: JobItem[]): number {
-  if (jobs.length === 0) return -1;
-  let bestIdx = 0;
-  let bestScore = -Infinity;
-
-  jobs.forEach((job, idx) => {
-    const dur = Math.max(1, job.costSeconds ?? job.seconds ?? 60);
-    const reward = (job.xp ?? 0) + (job.gold ?? 0) * 20;
-    const score = reward / dur;
-    if (score > bestScore) {
-      bestScore = score;
-      bestIdx = idx;
+function collectStrings(value: unknown, bucket: string[], depth = 0): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    bucket.push(value.toLowerCase());
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, bucket, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      bucket.push(k.toLowerCase());
+      collectStrings(v, bucket, depth + 1);
     }
+  }
+}
+
+function hasGearReward(job: JobItem): { matched: boolean; reason?: string } {
+  const candidates: Array<[string, unknown]> = [
+    ['reward', job.reward],
+    ['rewards', job.rewards],
+    ['loot', job.loot],
+    ['drops', job.drops],
+    ['gear', job.gear],
+    ['item', job.item],
+    ['items', job.items],
+    ['slots', job.slots],
+  ];
+
+  const tokens: string[] = [];
+  for (const [key, val] of candidates) {
+    if (val === undefined || val === null) continue;
+    if (Array.isArray(val) && val.length === 0) continue;
+    if (typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length === 0) continue;
+
+    tokens.push(key.toLowerCase());
+    collectStrings(val, tokens);
+
+    if (key === 'gear' || key === 'item' || key === 'items' || key === 'loot' || key === 'drops') {
+      return { matched: true, reason: `field:${key}` };
+    }
+  }
+
+  const joined = tokens.join(' ');
+  const hit = GEAR_KEYWORDS.find((kw) => joined.includes(kw));
+  if (hit) {
+    return { matched: true, reason: `keyword:${hit}` };
+  }
+
+  return { matched: false };
+}
+
+function getJobGoldValue(job: JobItem): number {
+  const rec = job as Record<string, unknown>;
+  const directGold =
+    typeof job.gold === 'number'
+      ? job.gold
+      : typeof rec.goldReward === 'number'
+        ? rec.goldReward
+        : 0;
+
+  const xpBonus = typeof job.xp === 'number' ? job.xp * 0.01 : 0;
+  return directGold + xpBonus;
+}
+
+function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
+  if (jobs.length === 0) return { slot: -1, reason: 'empty' };
+
+  const scored = jobs.map((job, idx) => {
+    const dur = Math.max(1, job.costSeconds ?? job.seconds ?? 60);
+    const goldValue = getJobGoldValue(job);
+    const goldPerSec = goldValue / dur;
+    return { idx, job, dur, goldValue, goldPerSec };
   });
 
-  return bestIdx;
+  // 1. Prioritas utama: hadiah gear/equipment
+  let bestGear: (typeof scored)[number] | null = null;
+  let bestGearReason = '';
+
+  for (const item of scored) {
+    const gearCheck = hasGearReward(item.job);
+    if (gearCheck.matched) {
+      if (
+        !bestGear ||
+        item.goldValue > bestGear.goldValue ||
+        (item.goldValue === bestGear.goldValue && item.goldPerSec > bestGear.goldPerSec)
+      ) {
+        bestGear = item;
+        bestGearReason = gearCheck.reason ?? 'gear';
+      }
+    }
+  }
+
+  if (bestGear) {
+    return {
+      slot: bestGear.idx,
+      reason: `gear-priority (${bestGearReason}, gold=${bestGear.goldValue.toFixed(1)})`,
+    };
+  }
+
+  // 2. Fallback tanpa gear: klasifikasikan berdasarkan gold (low / medium / high)
+  const sortedByGold = [...scored].sort((a, b) => a.goldValue - b.goldValue);
+  const minGold = sortedByGold[0].goldValue;
+  const maxGold = sortedByGold[sortedByGold.length - 1].goldValue;
+  const spread = maxGold - minGold;
+
+  const tiered = scored.map((item) => {
+    let tier: JobTier = 'medium';
+    if (spread === 0) {
+      tier = 'medium';
+    } else {
+      const ratio = (item.goldValue - minGold) / spread;
+      if (ratio < 0.34) tier = 'low';
+      else if (ratio >= 0.67) tier = 'high';
+      else tier = 'medium';
+    }
+    return { ...item, tier };
+  });
+
+  const midOrHigh = tiered.filter((item) => item.tier !== 'low');
+  const pool = midOrHigh.length > 0 ? midOrHigh : tiered;
+
+  pool.sort((a, b) => {
+    const tierWeight = (t: JobTier) => (t === 'high' ? 2 : t === 'medium' ? 1 : 0);
+    const tierDiff = tierWeight(b.tier) - tierWeight(a.tier);
+    if (tierDiff !== 0) return tierDiff;
+
+    if (b.goldValue !== a.goldValue) return b.goldValue - a.goldValue;
+    return b.goldPerSec - a.goldPerSec;
+  });
+
+  const chosen = pool[0];
+  return {
+    slot: chosen.idx,
+    reason: `gold-${chosen.tier} (gold=${chosen.goldValue.toFixed(1)}, gps=${chosen.goldPerSec.toFixed(2)})`,
+  };
+}
+
+function getTimeLeftSec(state: GameStateResponse): number {
+  const end = state.game?.run?.end;
+  if (!end) return 0;
+  const now = state.now ?? Date.now();
+  return Math.max(0, Math.ceil((end - now) / 1000));
 }
 
 function logState(state: GameStateResponse): void {
@@ -128,7 +314,7 @@ function logState(state: GameStateResponse): void {
   const w = state.world ?? {};
   const now = state.now ?? Date.now();
   const run = g.run;
-  const timeLeftSec = run?.end ? Math.max(0, Math.round((run.end - now) / 1000)) : 0;
+  const timeLeftSec = getTimeLeftSec(state);
   const jobs = state.jobs ?? [];
 
   console.log('[QtGame:State]', {
@@ -184,9 +370,26 @@ async function main(): Promise<void> {
     return;
   }
 
-  const now = state.now ?? Date.now();
-  const run = state.game?.run;
-  const timeLeftSec = run?.end ? Math.max(0, Math.round((run.end - now) / 1000)) : 0;
+  let run = state.game?.run;
+  let timeLeftSec = getTimeLeftSec(state);
+
+  if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
+    if (timeLeftSec > MAX_WAIT_SEC) {
+      console.log(
+        `[QtGame:Actions] Run id=${run.id} still has ${timeLeftSec}s left (> MAX_WAIT_SEC=${MAX_WAIT_SEC}s). Exiting.`,
+      );
+      return;
+    }
+
+    const waitMs = (timeLeftSec + 5) * 1000;
+    console.log(`[QtGame:Actions] Waiting ${timeLeftSec + 5}s for run id=${run.id} to finish...`);
+    await sleep(waitMs);
+
+    state = await fetchGameState();
+    logState(state);
+    run = state.game?.run;
+    timeLeftSec = getTimeLeftSec(state);
+  }
 
   // 1. Resolve run yang sudah selesai lalu refresh state agar jobs terbaru terbaca
   if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
@@ -194,11 +397,17 @@ async function main(): Promise<void> {
       throw new Error('Missing hero or version for resolve.');
     }
     console.log(`[QtGame:Action] Resolving run id=${run.id}...`);
-    const result = await postGameAction(state.world.me, state.version, {
+    const resolveRes = await postGameAction(state.world.me, state.version, {
       type: 'resolve',
       id: run.id,
     });
-    console.log('[QtGame:ActionResult]', result);
+    console.log('[QtGame:ResolveResult]', {
+      version: (resolveRes as GameStateResponse)?.version,
+      wins: (resolveRes as GameStateResponse)?.game?.wins,
+      xp: (resolveRes as GameStateResponse)?.game?.xp,
+      gold: (resolveRes as GameStateResponse)?.game?.gold,
+    });
+
     state = await fetchGameState();
     logState(state);
 
@@ -217,7 +426,8 @@ async function main(): Promise<void> {
   }
 
   const jobs = state.jobs ?? [];
-  const slot = pickBestJobSlot(jobs);
+  const picked = pickBestJobSlot(jobs);
+  const slot = picked.slot;
   const jobSet = typeof state.game?.jobs === 'number' ? state.game.jobs : latestRun?.id;
 
   if (
@@ -227,14 +437,19 @@ async function main(): Promise<void> {
     typeof state.version === 'number'
   ) {
     console.log(
-      `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${jobs[slot]?.title ?? 'unknown'})...`,
+      `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${jobs[slot]?.title ?? 'unknown'}) reason=${picked.reason}...`,
     );
-    const result = await postGameAction(state.world.me, state.version, {
+    const startRes = await postGameAction(state.world.me, state.version, {
       type: 'start',
       slot,
       set: jobSet,
     });
-    console.log('[QtGame:ActionResult]', result);
+    console.log('[QtGame:StartResult]', {
+      version: (startRes as GameStateResponse)?.version,
+      runId: (startRes as GameStateResponse)?.game?.run?.id,
+      resolved: (startRes as GameStateResponse)?.game?.run?.resolved,
+      wins: (startRes as GameStateResponse)?.game?.wins,
+    });
     return;
   }
 
