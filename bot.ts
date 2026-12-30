@@ -1,5 +1,3 @@
-import 'dotenv/config';
-
 const BASE_URL = (process.env.QTGAME_BASE_URL ?? 'https://qtgame.fun').replace(/\/+$/, '');
 const COOKIE = process.env.QTGAME_COOKIE;
 const STATE_PATH = process.env.QTGAME_STATE_PATH ?? '/api/state';
@@ -24,7 +22,7 @@ async function main(): Promise<void> {
   console.log(`[Probe] GET ${STATE_PATH} -> ${res.status}`);
 
   if (!res.ok) {
-    console.log(`[Probe:Body] ${text.slice(0, 300)}`);
+    console.log(`[Probe:Body] ${text.slice(0, 500)}`);
     process.exitCode = 1;
     return;
   }
@@ -37,7 +35,7 @@ async function main(): Promise<void> {
         : json;
     console.log('[Probe:Keys]', Object.keys(root));
   } catch {
-    console.log(`[Probe:Raw] ${text.slice(0, 300)}`);
+    console.log(`[Probe:Raw] ${text.slice(0, 500)}`);
   }
 }
 
