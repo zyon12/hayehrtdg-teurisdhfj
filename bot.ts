@@ -4,6 +4,7 @@ const BASE_URL = (process.env.QTGAME_BASE_URL ?? 'https://qtgame.fun').replace(/
 const COOKIE = process.env.QTGAME_COOKIE;
 const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
 const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS);
+const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE ?? 'false');
 const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE);
 const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '180');
 const TIMEOUT_MS = 25_000;
@@ -370,6 +371,11 @@ function canProceedWithHumanFlag(state: GameStateResponse): boolean {
 }
 
 async function tryCompleteRun(hero: string, version: number, runId: number): Promise<number> {
+  if (!ENABLE_COMPLETE) {
+    console.log(`[QtGame:CompleteDisabled] Skipping complete (return) for run id=${runId}.`);
+    return version;
+  }
+
   try {
     console.log(`[QtGame:Action] Completing (return) run id=${runId}...`);
     const completeRes = (await postGameAction(hero, version, {
