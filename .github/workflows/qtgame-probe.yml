@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
+    inputs:
+      enable_actions:
+        description: 'Enable write actions (e.g. resolve finished run when human.due is false)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 jobs:
   probe:
@@ -14,9 +23,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Probe qtgame state
+      - name: Probe qtgame state & actions
         env:
           QTGAME_BASE_URL: https://qtgame.fun
           QTGAME_STATE_PATH: /api/game
           QTGAME_COOKIE: ${{ secrets.QTGAME_COOKIE }}
+          QTGAME_ENABLE_ACTIONS: ${{ inputs.enable_actions || vars.QTGAME_ENABLE_ACTIONS || 'false' }}
         run: npx --yes tsx bot.ts
