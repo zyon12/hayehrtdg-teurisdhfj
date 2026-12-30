@@ -4,7 +4,7 @@ const BASE_URL = (process.env.QTGAME_BASE_URL ?? 'https://qtgame.fun').replace(/
 const COOKIE = process.env.QTGAME_COOKIE;
 const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
 const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS);
-const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE ?? 'false');
+const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE ?? 'true');
 const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE);
 const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '240');
 const WAIT_BUFFER_SEC = Number(process.env.QTGAME_WAIT_BUFFER_SEC ?? '20');
@@ -248,7 +248,9 @@ function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
     const dur = Math.max(1, job.costSeconds ?? job.seconds ?? 60);
     const goldValue = getJobGoldValue(job);
     const goldPerSec = goldValue / dur;
-    return { idx, job, dur, goldValue, goldPerSec };
+    const durationPenalty = dur >= 120 ? 1.5 : 0;
+    const adjustedGold = goldValue - durationPenalty;
+    return { idx, job, dur, goldValue, adjustedGold, goldPerSec };
   });
 
   console.log(
@@ -271,8 +273,8 @@ function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
     if (gearCheck.matched) {
       if (
         !bestGear ||
-        item.goldValue > bestGear.goldValue ||
-        (item.goldValue === bestGear.goldValue && item.goldPerSec > bestGear.goldPerSec)
+        item.adjustedGold > bestGear.adjustedGold ||
+        (item.adjustedGold === bestGear.adjustedGold && item.goldPerSec > bestGear.goldPerSec)
       ) {
         bestGear = item;
         bestGearReason = gearCheck.reason ?? 'gear';
@@ -287,9 +289,9 @@ function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
     };
   }
 
-  const sortedByGold = [...scored].sort((a, b) => a.goldValue - b.goldValue);
-  const minGold = sortedByGold[0].goldValue;
-  const maxGold = sortedByGold[sortedByGold.length - 1].goldValue;
+  const sortedByGold = [...scored].sort((a, b) => a.adjustedGold - b.adjustedGold);
+  const minGold = sortedByGold[0].adjustedGold;
+  const maxGold = sortedByGold[sortedByGold.length - 1].adjustedGold;
   const spread = maxGold - minGold;
 
   const tiered = scored.map((item) => {
@@ -297,7 +299,7 @@ function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
     if (spread === 0) {
       tier = 'medium';
     } else {
-      const ratio = (item.goldValue - minGold) / spread;
+      const ratio = (item.adjustedGold - minGold) / spread;
       if (ratio < 0.34) tier = 'low';
       else if (ratio >= 0.67) tier = 'high';
       else tier = 'medium';
@@ -313,7 +315,7 @@ function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
     const tierDiff = tierWeight(b.tier) - tierWeight(a.tier);
     if (tierDiff !== 0) return tierDiff;
 
-    if (b.goldValue !== a.goldValue) return b.goldValue - a.goldValue;
+    if (b.adjustedGold !== a.adjustedGold) return b.adjustedGold - a.adjustedGold;
     return b.goldPerSec - a.goldPerSec;
   });
 
@@ -538,7 +540,6 @@ async function main(): Promise<void> {
     if (jobSec > 0) timeLeftSec = jobSec;
   }
 
-  // Tunggu run aktif selesai + buffer sebelum resolve (tidak pernah return di tengah loading)
   if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
     const safeBuffer = Math.max(0, WAIT_BUFFER_SEC);
     const totalWaitSec = timeLeftSec + safeBuffer;
@@ -570,7 +571,6 @@ async function main(): Promise<void> {
     }
   }
 
-  // 1. Resolve jika belum resolved & waktu habis
   if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
     if (!state.world?.me || typeof state.version !== 'number') {
       throw new Error('Missing hero or version for resolve.');
@@ -600,7 +600,6 @@ async function main(): Promise<void> {
     state = await handlePostResolveJobs(state, run.id, state.version ?? 0);
   }
 
-  // 2. Start job terbaik jika tidak ada run aktif (atau sudah resolved)
   const latestRun = state.game?.run;
   const canStartJob = !latestRun || Boolean(latestRun.resolved);
   if (!canStartJob) {
