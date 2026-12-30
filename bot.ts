@@ -4,6 +4,7 @@ const BASE_URL = (process.env.QTGAME_BASE_URL ?? 'https://qtgame.fun').replace(/
 const COOKIE = process.env.QTGAME_COOKIE;
 const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
 const ENABLE_ACTIONS = process.env.QTGAME_ENABLE_ACTIONS === 'true';
+const IGNORE_HUMAN_DUE = process.env.QTGAME_IGNORE_HUMAN_DUE === 'true';
 const TIMEOUT_MS = 25_000;
 
 type JobItem = {
@@ -17,7 +18,7 @@ type JobItem = {
 type GameStateResponse = {
   version?: number;
   now?: number;
-  human?: { due?: boolean };
+  human?: { site?: string; due?: boolean };
   jobs?: JobItem[];
   game?: {
     role?: string;
@@ -156,6 +157,15 @@ function logState(state: GameStateResponse): void {
   });
 }
 
+function canProceedWithHumanFlag(state: GameStateResponse): boolean {
+  if (!state.human?.due) return true;
+  if (IGNORE_HUMAN_DUE) {
+    console.log('[QtGame:Actions] Proceeding despite human.due=true (QTGAME_IGNORE_HUMAN_DUE=true).');
+    return true;
+  }
+  return false;
+}
+
 async function main(): Promise<void> {
   if (!COOKIE) {
     throw new Error('Missing QTGAME_COOKIE environment variable.');
@@ -169,7 +179,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (state.human?.due) {
+  if (!canProceedWithHumanFlag(state)) {
     console.log('[QtGame:Actions] Skipped because human.due is true.');
     return;
   }
@@ -192,7 +202,7 @@ async function main(): Promise<void> {
     state = await fetchGameState();
     logState(state);
 
-    if (state.human?.due) {
+    if (!canProceedWithHumanFlag(state)) {
       console.log('[QtGame:Actions] Stopped after resolve because human.due is true.');
       return;
     }
