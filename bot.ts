@@ -6,11 +6,19 @@ const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
 const ENABLE_ACTIONS = process.env.QTGAME_ENABLE_ACTIONS === 'true';
 const TIMEOUT_MS = 25_000;
 
+type JobItem = {
+  title?: string;
+  seconds?: number;
+  costSeconds?: number;
+  xp?: number;
+  gold?: number;
+};
+
 type GameStateResponse = {
   version?: number;
   now?: number;
   human?: { due?: boolean };
-  jobs?: Array<{ title?: string }>;
+  jobs?: JobItem[];
   game?: {
     role?: string;
     level?: number;
@@ -18,6 +26,7 @@ type GameStateResponse = {
     gold?: number;
     tokens?: number;
     wins?: number;
+    jobs?: number;
     cup?: { readyAt?: number };
     run?: {
       id?: number;
@@ -67,16 +76,10 @@ async function fetchGameState(): Promise<GameStateResponse> {
 }
 
 async function postGameAction(
-  state: GameStateResponse,
+  hero: string,
+  version: number,
   action: Record<string, unknown>,
 ): Promise<unknown> {
-  const hero = state.world?.me;
-  const version = state.version;
-
-  if (!hero || typeof version !== 'number') {
-    throw new Error(`Missing hero (${hero}) or version (${version}) in state.`);
-  }
-
   const payload: GameActionPayload = {
     hero,
     version,
@@ -101,13 +104,31 @@ async function postGameAction(
   }
 }
 
-async function main(): Promise<void> {
-  const state = await fetchGameState();
+function pickBestJobSlot(jobs: JobItem[]): number {
+  if (jobs.length === 0) return -1;
+  let bestIdx = 0;
+  let bestScore = -Infinity;
+
+  jobs.forEach((job, idx) => {
+    const dur = Math.max(1, job.costSeconds ?? job.seconds ?? 60);
+    const reward = (job.xp ?? 0) + (job.gold ?? 0) * 20;
+    const score = reward / dur;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
+  });
+
+  return bestIdx;
+}
+
+function logState(state: GameStateResponse): void {
   const g = state.game ?? {};
   const w = state.world ?? {};
   const now = state.now ?? Date.now();
   const run = g.run;
   const timeLeftSec = run?.end ? Math.max(0, Math.round((run.end - now) / 1000)) : 0;
+  const jobs = state.jobs ?? [];
 
   console.log('[QtGame:State]', {
     hero: w.me,
@@ -121,7 +142,8 @@ async function main(): Promise<void> {
     rank: w.rank,
     unreadReports: w.unreadReports,
     humanDue: state.human?.due ?? false,
-    jobsAvailable: state.jobs?.length ?? 0,
+    jobsAvailable: jobs.length,
+    jobsCounter: g.jobs,
     cupReadyInSec: g.cup?.readyAt ? Math.max(0, Math.round((g.cup.readyAt - now) / 1000)) : null,
     run: run
       ? {
@@ -132,6 +154,15 @@ async function main(): Promise<void> {
         }
       : null,
   });
+}
+
+async function main(): Promise<void> {
+  if (!COOKIE) {
+    throw new Error('Missing QTGAME_COOKIE environment variable.');
+  }
+
+  let state = await fetchGameState();
+  logState(state);
 
   if (!ENABLE_ACTIONS) {
     console.log('[QtGame:Actions] Disabled (set QTGAME_ENABLE_ACTIONS=true to enable).');
@@ -143,10 +174,56 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Otomatis resolve run jika sudah selesai dan belum di-resolve
+  const now = state.now ?? Date.now();
+  const run = state.game?.run;
+  const timeLeftSec = run?.end ? Math.max(0, Math.round((run.end - now) / 1000)) : 0;
+
+  // 1. Resolve run yang sudah selesai lalu refresh state agar jobs terbaru terbaca
   if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
+    if (!state.world?.me || typeof state.version !== 'number') {
+      throw new Error('Missing hero or version for resolve.');
+    }
     console.log(`[QtGame:Action] Resolving run id=${run.id}...`);
-    const result = await postGameAction(state, { type: 'resolve', id: run.id });
+    const result = await postGameAction(state.world.me, state.version, {
+      type: 'resolve',
+      id: run.id,
+    });
+    console.log('[QtGame:ActionResult]', result);
+    state = await fetchGameState();
+    logState(state);
+
+    if (state.human?.due) {
+      console.log('[QtGame:Actions] Stopped after resolve because human.due is true.');
+      return;
+    }
+  }
+
+  // 2. Start job terbaik jika tidak ada run aktif (atau sudah resolved)
+  const latestRun = state.game?.run;
+  const canStartJob = !latestRun || Boolean(latestRun.resolved);
+  if (!canStartJob) {
+    console.log('[QtGame:Actions] Active run still in progress.');
+    return;
+  }
+
+  const jobs = state.jobs ?? [];
+  const slot = pickBestJobSlot(jobs);
+  const jobSet = typeof state.game?.jobs === 'number' ? state.game.jobs : latestRun?.id;
+
+  if (
+    slot >= 0 &&
+    typeof jobSet === 'number' &&
+    state.world?.me &&
+    typeof state.version === 'number'
+  ) {
+    console.log(
+      `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${jobs[slot]?.title ?? 'unknown'})...`,
+    );
+    const result = await postGameAction(state.world.me, state.version, {
+      type: 'start',
+      slot,
+      set: jobSet,
+    });
     console.log('[QtGame:ActionResult]', result);
     return;
   }
