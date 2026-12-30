@@ -3,22 +3,33 @@ const COOKIE = process.env.QTGAME_COOKIE;
 const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game/state').trim();
 const TIMEOUT_MS = 25_000;
 
-const KEYS = ['action', 'type', 'command', 'cmd', 'endpoint', 'route', 'op', 'method'];
-const VALUES = [
-  'get_state',
-  'getState',
-  'fetch_state',
-  'load',
-  'sync',
-  'init',
-  'bootstrap',
-  'status',
-  'info',
-  'me',
-  'snapshot',
-  'tavern',
-  'game',
-];
+type GameStateResponse = {
+  dev?: boolean;
+  version?: number;
+  now?: number;
+  game?: {
+    role?: string;
+    level?: number;
+    xp?: number;
+    energy?: number;
+    gold?: number;
+    tokens?: number;
+    wins?: number;
+    misses?: number;
+    arenaWins?: number;
+    jobs?: number;
+    cup?: { pick?: number; amount?: number; answer?: number; readyAt?: number };
+  };
+  human?: { site?: string; due?: boolean };
+  jobs?: Array<{ title?: string }>;
+  world?: {
+    me?: string;
+    rank?: number;
+    unreadReports?: number;
+    unreadMessages?: number;
+    rivals?: string[];
+  };
+};
 
 function buildHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
@@ -31,34 +42,47 @@ function buildHeaders(): Record<string, string> {
   return headers;
 }
 
-async function main(): Promise<void> {
+async function fetchGameState(): Promise<GameStateResponse> {
   const normalized = STATE_PATH.startsWith('/') ? STATE_PATH : `/${STATE_PATH}`;
   const url = `${BASE_URL}${normalized}`;
-  console.log(`[Probe:Start] Target: ${url}`);
 
-  for (const key of KEYS) {
-    for (const val of VALUES) {
-      const payload = JSON.stringify({ [key]: val });
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: buildHeaders(),
-        body: payload,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({}),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
 
-      const text = await res.text();
-      if (res.status !== 404 && res.status !== 400) {
-        console.log(`[Probe:HIT] ${payload} -> ${res.status} | ${text.slice(0, 400)}`);
-        if (res.ok) return;
-      }
-    }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`POST ${normalized} -> ${res.status}: ${text.slice(0, 300)}`);
   }
 
-  console.log('[Probe:Done] Semua kombinasi key/value mengembalikan 400/404.');
-  process.exitCode = 1;
+  return JSON.parse(text) as GameStateResponse;
+}
+
+async function main(): Promise<void> {
+  const state = await fetchGameState();
+  const g = state.game ?? {};
+  const w = state.world ?? {};
+
+  console.log('[QtGame:State]', {
+    version: state.version,
+    role: g.role,
+    level: g.level,
+    energy: g.energy !== undefined ? Number(g.energy.toFixed(2)) : undefined,
+    gold: g.gold,
+    tokens: g.tokens,
+    wins: g.wins,
+    rank: w.rank,
+    unreadReports: w.unreadReports,
+    humanDue: state.human?.due ?? false,
+    jobsCount: state.jobs?.length ?? 0,
+    cupReadyAt: g.cup?.readyAt,
+  });
 }
 
 void main().catch((err) => {
-  console.error('[Probe:Error]', err instanceof Error ? err.message : String(err));
+  console.error('[QtGame:Error]', err instanceof Error ? err.message : String(err));
   process.exitCode = 1;
 });
