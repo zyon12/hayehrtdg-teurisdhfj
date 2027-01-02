@@ -1,637 +1,699 @@
-import crypto from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 
 const BASE_URL = (process.env.QTGAME_BASE_URL ?? 'https://qtgame.fun').replace(/\/+$/, '');
-const STATE_PATH = process.env.QTGAME_STATE_PATH ?? '/api/game';
-const ACTION_PATH = process.env.QTGAME_ACTION_PATH ?? '/api/game';
-const COOKIE = (process.env.QTGAME_COOKIE ?? '').trim();
-
-const parseBool = (value: string | undefined, fallback = false): boolean => {
-  if (value === undefined) return fallback;
-  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
-};
-
-const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS, false);
-const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE, true);
-const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE, false);
-const IGNORE_STALE_DUNGEON_RUN = parseBool(process.env.QTGAME_IGNORE_STALE_DUNGEON_RUN, false);
-
+const COOKIE = process.env.QTGAME_COOKIE;
+const STATE_PATH = (process.env.QTGAME_STATE_PATH ?? '/api/game').trim();
+const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS);
+const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE ?? 'true');
+const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE);
 const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '240');
 const WAIT_BUFFER_SEC = Number(process.env.QTGAME_WAIT_BUFFER_SEC ?? '20');
-const WAIT_AFTER_START = parseBool(process.env.QTGAME_WAIT_AFTER_START, true);
-const JOB_POLL_ATTEMPTS = Number(process.env.QTGAME_JOB_POLL_ATTEMPTS ?? '1');
+const WAIT_AFTER_START = parseBool(process.env.QTGAME_WAIT_AFTER_START ?? 'true');
+const JOB_POLL_ATTEMPTS = Number(process.env.QTGAME_JOB_POLL_ATTEMPTS ?? '3');
 const JOB_POLL_INTERVAL_MS = Number(process.env.QTGAME_JOB_POLL_INTERVAL_MS ?? '4000');
+const TIMEOUT_MS = 25_000;
 
-// Prioritas: Dungeon gratis dulu (meski energi belum habis), lalu lanjut Quest/Tavern
-const DUNGEON_FIRST = true;
-const MIN_ENERGY_FOR_JOB = 1; // ambang minimal untuk mulai quest tavern
-const DUNGEON_INDEX_FALLBACK = 0;
-const DUNGEON_FLOOR_FALLBACK = 1;
-const DUNGEON_PAID = false; // dikunci gratis (tanpa bayar koin/gold)
-const ALLOW_FREE_DUNGEON_UNLOCK = false; // dikunci mati agar tidak memotong gold/koin
-const DUNGEON_MIN_LEVEL = 0;
-const ENABLE_DUNGEON_RETURN = false; // tidak ada request POST Return terdeteksi di Network tab
-const DUNGEON_RETURN_TYPE = 'return';
-
-// Batas minimal level karakter per floor (opsional, jangan masuk kalau level kurang)
-const FLOOR_MIN_LEVELS: Record<number, number> = {
-  3: 20,
-};
-
-const DUNGEON_NAMES: Record<number, string> = {
-  0: 'Crumb Catacombs',
-  1: 'Gullrock Mine',
-  2: 'The Sunken Keep',
-  3: 'Witchlight Fen',
-  4: 'Cinder Peak',
-};
-
-interface JobOption {
-  title?: string;
-  gold?: number;
-  xp?: number;
-  sec?: number;
-  duration?: number;
-  [key: string]: unknown;
-}
-
-interface ActiveRun {
-  id?: number;
-  job?: unknown;
-  resolved?: boolean;
-  end?: number;
-  endAt?: number;
-  timeLeftSec?: number;
-  [key: string]: unknown;
-}
-
-interface GameStateResponse {
-  version?: number;
-  now?: number;
-  human?: {
-    due?: boolean;
-    [key: string]: unknown;
-  };
-  jobs?: JobOption[];
-  game?: {
-    role?: string;
-    level?: number;
-    energy?: number;
-    gold?: number;
-    xp?: number;
-    tokens?: number;
-    wins?: number;
-    jobs?: number;
-    cup?: {
-      readyAt?: number;
-      [key: string]: unknown;
-    };
-    dungeonAt?: number;
-    depths?: number[];
-    report?: {
-      run?: ActiveRun | null;
-      [key: string]: unknown;
-    };
-    [key: string]: unknown;
-  };
-  world?: {
-    me?: string;
-    rank?: number;
-    unreadReports?: number;
-    [key: string]: unknown;
-  };
-  [key: string]: unknown;
-}
-
-function normalizeEpochMs(value: number): number {
-  return value < 1e12 ? value * 1000 : value;
+function parseBool(value: string | undefined): boolean {
+  if (!value) return false;
+  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildHeaders(hasJsonBody = false): Record<string, string> {
+function formatDuration(totalSec: number): string {
+  const safe = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}m ${secs}s`;
+}
+
+type JobItem = {
+  title?: string;
+  seconds?: number;
+  costSeconds?: number;
+  xp?: number;
+  gold?: number;
+  goldReward?: number;
+  reward?: unknown;
+  rewards?: unknown;
+  loot?: unknown;
+  drops?: unknown;
+  gear?: unknown;
+  item?: unknown;
+  items?: unknown;
+  slots?: unknown;
+};
+
+type JobTier = 'low' | 'medium' | 'high';
+
+type GameStateResponse = {
+  version?: number;
+  now?: number;
+  human?: { site?: string; due?: boolean };
+  jobs?: JobItem[];
+  game?: {
+    role?: string;
+    level?: number;
+    energy?: number;
+    gold?: number;
+    tokens?: number;
+    wins?: number;
+    jobs?: number;
+    xp?: number;
+    cup?: { readyAt?: number };
+    run?: {
+      id?: number;
+      start?: number;
+      end?: number;
+      resolved?: boolean;
+      job?: { title?: string };
+    };
+  };
+  world?: {
+    me?: string;
+    rank?: number;
+    unreadReports?: number;
+  };
+};
+
+type GameActionPayload = {
+  hero: string;
+  version: number;
+  request: string;
+  action: Record<string, unknown>;
+};
+
+const GEAR_KEYWORDS = [
+  'armor',
+  'weapon',
+  'sword',
+  'bow',
+  'staff',
+  'dagger',
+  'axe',
+  'shield',
+  'helm',
+  'helmet',
+  'hood',
+  'robe',
+  'robes',
+  'chest',
+  'boots',
+  'feet',
+  'gloves',
+  'grips',
+  'hands',
+  'belt',
+  'waist',
+  'ring',
+  'amulet',
+  'gear',
+  'equip',
+  'equipment',
+  'senjata',
+  'zirah',
+  'baju',
+  'sepatu',
+  'sarung',
+  'sabuk',
+];
+
+function buildHeaders(withJsonBody = false): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'User-Agent': 'qtgame-bot/1.0',
+    'User-Agent': 'Mozilla/5.0',
   };
+  if (withJsonBody) {
+    headers['Content-Type'] = 'application/json';
+    headers.Origin = BASE_URL;
+    headers.Referer = `${BASE_URL}/`;
+  }
   if (COOKIE) headers.Cookie = COOKIE;
-  if (hasJsonBody) headers['Content-Type'] = 'application/json';
   return headers;
 }
 
 async function fetchGameState(): Promise<GameStateResponse> {
-  const res = await fetch(`${BASE_URL}${STATE_PATH}`, {
+  const normalized = STATE_PATH.startsWith('/') ? STATE_PATH : `/${STATE_PATH}`;
+  const res = await fetch(`${BASE_URL}${normalized}`, {
     method: 'GET',
     headers: buildHeaders(false),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`GET ${STATE_PATH} failed (${res.status}): ${text.slice(0, 300)}`);
-  }
-  return (await res.json()) as GameStateResponse;
+  const text = await res.text();
+  if (!res.ok) throw new Error(`GET ${normalized} -> ${res.status}: ${text.slice(0, 300)}`);
+  return JSON.parse(text) as GameStateResponse;
 }
 
 async function postGameAction(
   hero: string,
   version: number,
   action: Record<string, unknown>,
-): Promise<GameStateResponse> {
-  const payload = {
+): Promise<unknown> {
+  const payload: GameActionPayload = {
     hero,
     version,
-    request: crypto.randomUUID(),
+    request: randomUUID(),
     action,
   };
-  const res = await fetch(`${BASE_URL}${ACTION_PATH}`, {
+
+  const normalized = STATE_PATH.startsWith('/') ? STATE_PATH : `/${STATE_PATH}`;
+  const res = await fetch(`${BASE_URL}${normalized}`, {
     method: 'POST',
     headers: buildHeaders(true),
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(
-      `POST ${ACTION_PATH} (${String(action.type)}) failed (${res.status}): ${text.slice(0, 300)}`,
-    );
+
+  const text = await res.text();
+  if (!res.ok) throw new Error(`POST ${normalized} -> ${res.status}: ${text.slice(0, 300)}`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
   }
-  return (await res.json()) as GameStateResponse;
 }
 
-function getRunTimeLeftSec(state: GameStateResponse, run: ActiveRun | null): number {
-  if (!run) return 0;
-  if (typeof run.timeLeftSec === 'number') return Math.max(0, Math.ceil(run.timeLeftSec));
-  const rawEnd = run.end ?? run.endAt;
-  if (typeof rawEnd === 'number') {
-    const nowMs = state.now ? normalizeEpochMs(state.now) : Date.now();
-    return Math.max(0, Math.ceil((normalizeEpochMs(rawEnd) - nowMs) / 1000));
+function collectStrings(value: unknown, bucket: string[], depth = 0): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    bucket.push(value.toLowerCase());
+    return;
   }
-  return 0;
+  if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, bucket, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      bucket.push(k.toLowerCase());
+      collectStrings(v, bucket, depth + 1);
+    }
+  }
 }
 
-function getCupReadyInSec(state: GameStateResponse): number {
-  const rawReadyAt = state.game?.cup?.readyAt;
-  if (typeof rawReadyAt !== 'number') return 0;
-  const nowMs = state.now ? normalizeEpochMs(state.now) : Date.now();
-  return Math.max(0, Math.ceil((normalizeEpochMs(rawReadyAt) - nowMs) / 1000));
+function hasGearReward(job: JobItem): { matched: boolean; reason?: string } {
+  const candidates: Array<[string, unknown]> = [
+    ['reward', job.reward],
+    ['rewards', job.rewards],
+    ['loot', job.loot],
+    ['drops', job.drops],
+    ['gear', job.gear],
+    ['item', job.item],
+    ['items', job.items],
+    ['slots', job.slots],
+  ];
+
+  const tokens: string[] = [];
+  for (const [key, val] of candidates) {
+    if (val === undefined || val === null) continue;
+    if (Array.isArray(val) && val.length === 0) continue;
+    if (typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length === 0) continue;
+
+    tokens.push(key.toLowerCase());
+    collectStrings(val, tokens);
+
+    if (key === 'gear' || key === 'item' || key === 'items' || key === 'loot' || key === 'drops') {
+      return { matched: true, reason: `field:${key}` };
+    }
+  }
+
+  const joined = tokens.join(' ');
+  const hit = GEAR_KEYWORDS.find((kw) => joined.includes(kw));
+  if (hit) {
+    return { matched: true, reason: `keyword:${hit}` };
+  }
+
+  return { matched: false };
 }
 
-function getDungeonCooldownSec(state: GameStateResponse): number {
-  const rawAt = state.game?.dungeonAt;
-  if (typeof rawAt !== 'number') return 0;
-  const nowMs = state.now ? normalizeEpochMs(state.now) : Date.now();
-  return Math.max(0, Math.ceil((normalizeEpochMs(rawAt) - nowMs) / 1000));
+function getJobGoldValue(job: JobItem): number {
+  const rec = job as Record<string, unknown>;
+  const directGold =
+    typeof job.gold === 'number'
+      ? job.gold
+      : typeof rec.goldReward === 'number'
+        ? rec.goldReward
+        : 0;
+
+  const xpBonus = typeof job.xp === 'number' ? job.xp * 0.01 : 0;
+  return directGold + xpBonus;
 }
 
-// Perkiraan level musuh di floor = depth + 1
-// Titik referensi dari screenshot:
-// - Index 1 (Gullrock Mine): Floor 4 = Level 64
-// - Index 2 (The Sunken Keep): Floor 2 = Level 69
-function estimateDungeonEnemyLevel(index: number, depth: number): number {
-  const floor = depth + 1;
+function pickBestJobSlot(jobs: JobItem[]): { slot: number; reason: string } {
+  if (jobs.length === 0) return { slot: -1, reason: 'empty' };
 
-  if (index === 1 && floor === 4) return 64;
-  if (index === 2 && floor === 2) return 69;
+  const scored = jobs.map((job, idx) => {
+    const dur = Math.max(1, job.costSeconds ?? job.seconds ?? 60);
+    const goldValue = getJobGoldValue(job);
+    const goldPerSec = goldValue / dur;
+    const durationPenalty = dur >= 120 ? 1.5 : 0;
+    const adjustedGold = goldValue - durationPenalty;
+    return { idx, job, dur, goldValue, adjustedGold, goldPerSec };
+  });
 
-  const estimatedBaseByIndex: Record<number, number> = {
-    0: 45, // Crumb Catacombs
-    1: 61, // Gullrock Mine
-    2: 68, // The Sunken Keep
-    3: 80, // Witchlight Fen
-    4: 95, // Cinder Peak (terkunci)
+  console.log(
+    '[QtGame:Jobs]',
+    scored.map((s) => ({
+      slot: s.idx,
+      title: s.job.title,
+      gold: s.job.gold ?? (s.job as Record<string, unknown>).goldReward ?? 0,
+      xp: s.job.xp ?? 0,
+      sec: s.dur,
+      gps: Number(s.goldPerSec.toFixed(3)),
+    })),
+  );
+
+  let bestGear: (typeof scored)[number] | null = null;
+  let bestGearReason = '';
+
+  for (const item of scored) {
+    const gearCheck = hasGearReward(item.job);
+    if (gearCheck.matched) {
+      if (
+        !bestGear ||
+        item.adjustedGold > bestGear.adjustedGold ||
+        (item.adjustedGold === bestGear.adjustedGold && item.goldPerSec > bestGear.goldPerSec)
+      ) {
+        bestGear = item;
+        bestGearReason = gearCheck.reason ?? 'gear';
+      }
+    }
+  }
+
+  if (bestGear) {
+    return {
+      slot: bestGear.idx,
+      reason: `gear-priority (${bestGearReason}, gold=${bestGear.goldValue.toFixed(1)})`,
+    };
+  }
+
+  const sortedByGold = [...scored].sort((a, b) => a.adjustedGold - b.adjustedGold);
+  const minGold = sortedByGold[0].adjustedGold;
+  const maxGold = sortedByGold[sortedByGold.length - 1].adjustedGold;
+  const spread = maxGold - minGold;
+
+  const tiered = scored.map((item) => {
+    let tier: JobTier = 'medium';
+    if (spread === 0) {
+      tier = 'medium';
+    } else {
+      const ratio = (item.adjustedGold - minGold) / spread;
+      if (ratio < 0.34) tier = 'low';
+      else if (ratio >= 0.67) tier = 'high';
+      else tier = 'medium';
+    }
+    return { ...item, tier };
+  });
+
+  const midOrHigh = tiered.filter((item) => item.tier !== 'low');
+  const pool = midOrHigh.length > 0 ? midOrHigh : tiered;
+
+  pool.sort((a, b) => {
+    const tierWeight = (t: JobTier) => (t === 'high' ? 2 : t === 'medium' ? 1 : 0);
+    const tierDiff = tierWeight(b.tier) - tierWeight(a.tier);
+    if (tierDiff !== 0) return tierDiff;
+
+    if (b.adjustedGold !== a.adjustedGold) return b.adjustedGold - a.adjustedGold;
+    return b.goldPerSec - a.goldPerSec;
+  });
+
+  const chosen = pool[0];
+  return {
+    slot: chosen.idx,
+    reason: `gold-${chosen.tier} (gold=${chosen.goldValue.toFixed(1)}, gps=${chosen.goldPerSec.toFixed(2)})`,
   };
-
-  const base = estimatedBaseByIndex[index] ?? 50 + index * 10;
-  return base + (floor - 1);
 }
 
-// Pilih dungeon yang sudah terbuka (depth >= 0) dengan perkiraan level musuh paling rendah
-function pickLowestEnemyLevelDungeonIndex(state: GameStateResponse): number | null {
-  const depths = state.game?.depths;
-  if (!Array.isArray(depths) || depths.length === 0) return DUNGEON_INDEX_FALLBACK;
-
-  const unlocked = depths
-    .map((depth, index) => ({
-      index,
-      depth,
-      floor: depth + 1,
-      estLevel: estimateDungeonEnemyLevel(index, depth),
-    }))
-    .filter((d) => typeof d.depth === 'number' && d.depth >= 0);
-
-  if (unlocked.length === 0) return null;
-
-  unlocked.sort((a, b) => a.estLevel - b.estLevel || a.floor - b.floor || a.index - b.index);
-  return unlocked[0].index;
+function normalizeEpochMs(ts: number): number {
+  return ts < 1e12 ? ts * 1000 : ts;
 }
 
-function resolveDungeonFloor(state: GameStateResponse, index: number): number {
-  const depthVal = state.game?.depths?.[index];
-  if (typeof depthVal === 'number' && depthVal >= 0) {
-    return depthVal + 1;
-  }
-  return DUNGEON_FLOOR_FALLBACK;
+function getTimeLeftSec(state: GameStateResponse): number {
+  const rawEnd = state.game?.run?.end;
+  if (!rawEnd) return 0;
+  const endMs = normalizeEpochMs(rawEnd);
+  const nowMs = state.now ? normalizeEpochMs(state.now) : Date.now();
+  return Math.max(0, Math.ceil((endMs - nowMs) / 1000));
 }
 
-function getFloorMinLevel(floor: number): number {
-  return FLOOR_MIN_LEVELS[floor] ?? DUNGEON_MIN_LEVEL;
-}
-
-function isDungeonRun(run: ActiveRun | null): boolean {
-  if (!run || !run.job || typeof run.job !== 'object') return false;
-  const job = run.job as Record<string, unknown>;
-  const icon = String(job.icon ?? '');
-  const title = String(job.title ?? '');
-  return Boolean(job.enemy) || icon.startsWith('guardian-') || title.includes('·');
-}
-
-function getRunTitle(run: ActiveRun | null): string | undefined {
-  if (!run || !run.job || typeof run.job !== 'object') return undefined;
-  const title = (run.job as Record<string, unknown>).title;
-  return typeof title === 'string' ? title : undefined;
+function isRunTrulyDone(state: GameStateResponse, expectedRunId?: number): boolean {
+  const run = state.game?.run;
+  if (!run || run.id === undefined) return false;
+  if (expectedRunId !== undefined && run.id !== expectedRunId) return false;
+  if (!run.resolved) return false;
+  if (getTimeLeftSec(state) > 0) return false;
+  return true;
 }
 
 function logState(state: GameStateResponse): void {
-  const run = state.game?.report?.run ?? null;
-  const cdSec = getDungeonCooldownSec(state);
-  const nextDungeonIndex = pickLowestEnemyLevelDungeonIndex(state);
-  const nextDepth =
-    nextDungeonIndex !== null ? (state.game?.depths?.[nextDungeonIndex] ?? -1) : -1;
+  const g = state.game ?? {};
+  const w = state.world ?? {};
+  const now = state.now ? normalizeEpochMs(state.now) : Date.now();
+  const run = g.run;
+  const timeLeftSec = getTimeLeftSec(state);
+  const jobs = state.jobs ?? [];
 
   console.log('[QtGame:State]', {
-    hero: state.world?.me,
+    hero: w.me,
     version: state.version,
-    role: state.game?.role,
-    level: state.game?.level,
-    energy: Number((state.game?.energy ?? 0).toFixed(2)),
-    gold: state.game?.gold,
-    tokens: state.game?.tokens,
-    wins: state.game?.wins,
-    rank: state.world?.rank,
-    unreadReports: state.world?.unreadReports,
-    humanDue: Boolean(state.human?.due),
-    jobsAvailable: state.jobs?.length ?? 0,
-    jobsCounter: state.game?.jobs,
-    cupReadyInSec: getCupReadyInSec(state),
-    dungeonCooldownSec: cdSec,
-    dungeonCooldownMin: Math.ceil(cdSec / 60),
-    depths: state.game?.depths,
-    nextLowestDungeon:
-      nextDungeonIndex !== null && nextDepth >= 0
-        ? {
-            index: nextDungeonIndex,
-            name: DUNGEON_NAMES[nextDungeonIndex] ?? `Dungeon #${nextDungeonIndex}`,
-            floor: resolveDungeonFloor(state, nextDungeonIndex),
-            estEnemyLevel: estimateDungeonEnemyLevel(nextDungeonIndex, nextDepth),
-          }
-        : null,
+    role: g.role,
+    level: g.level,
+    energy: g.energy !== undefined ? Number(g.energy.toFixed(2)) : undefined,
+    gold: g.gold,
+    tokens: g.tokens,
+    wins: g.wins,
+    rank: w.rank,
+    unreadReports: w.unreadReports,
+    humanDue: state.human?.due ?? false,
+    jobsAvailable: jobs.length,
+    jobsCounter: g.jobs,
+    cupReadyInSec: g.cup?.readyAt
+      ? Math.max(0, Math.round((normalizeEpochMs(g.cup.readyAt) - now) / 1000))
+      : null,
     run: run
       ? {
           id: run.id,
-          title: getRunTitle(run),
-          isDungeon: isDungeonRun(run),
+          job: run.job?.title,
           resolved: Boolean(run.resolved),
-          timeLeftSec: getRunTimeLeftSec(state, run),
+          timeLeftSec,
         }
       : null,
   });
 }
 
-function pickBestJob(jobs: JobOption[]): { slot: number; job: JobOption; gps: number } | null {
-  if (!jobs.length) return null;
-  const scored = jobs.map((job, slot) => {
-    const sec = Math.max(1, Number(job.sec ?? job.duration ?? 60));
-    const gold = Number(job.gold ?? 0);
-    return { slot, job, gps: gold / sec };
-  });
-
-  scored.sort((a, b) => {
-    if (Math.abs(b.gps - a.gps) > 0.005) return b.gps - a.gps;
-    return Number(b.job.gold ?? 0) - Number(a.job.gold ?? 0);
-  });
-
-  return scored[0];
+function canProceedWithHumanFlag(state: GameStateResponse): boolean {
+  if (!state.human?.due) return true;
+  if (IGNORE_HUMAN_DUE) {
+    console.log('[QtGame:Actions] Proceeding despite human.due=true (QTGAME_IGNORE_HUMAN_DUE=true).');
+    return true;
+  }
+  return false;
 }
 
-async function tryFreeDungeon(state: GameStateResponse): Promise<{
-  crawled: boolean;
-  state: GameStateResponse;
-}> {
+async function pollJobsAfterResolve(initialState: GameStateResponse): Promise<GameStateResponse> {
+  let state = initialState;
+  const attempts = Math.max(0, JOB_POLL_ATTEMPTS);
+  const intervalMs = Math.max(1000, JOB_POLL_INTERVAL_MS);
+
+  for (let i = 1; i <= attempts; i++) {
+    if ((state.jobs ?? []).length > 0) return state;
+    console.log(
+      `[QtGame:JobPoll] Waiting ${intervalMs}ms for new jobs without return (attempt ${i}/${attempts})...`,
+    );
+    await sleep(intervalMs);
+    state = await fetchGameState();
+    logState(state);
+  }
+
+  return state;
+}
+
+async function tryCompleteRun(
+  state: GameStateResponse,
+  runId: number,
+  fallbackVersion: number,
+): Promise<number> {
   const hero = state.world?.me;
-  const version = state.version;
-  const level = state.game?.level ?? 0;
+  const currentVersion = typeof state.version === 'number' ? state.version : fallbackVersion;
 
-  if (!hero || typeof version !== 'number') {
-    console.log('[QtGame:DungeonSkipped] No dungeon run executed (missing hero/version).');
-    return { crawled: false, state };
+  if (!ENABLE_COMPLETE) {
+    console.log(`[QtGame:CompleteDisabled] Skipping complete (return) for run id=${runId}.`);
+    return currentVersion;
   }
 
-  const targetIndex = pickLowestEnemyLevelDungeonIndex(state);
-  if (targetIndex === null) {
-    console.log('[QtGame:DungeonSkipped] No dungeon run executed (no unlocked dungeon).');
-    return { crawled: false, state };
-  }
-
-  const currentDepth = state.game?.depths?.[targetIndex];
-  if (currentDepth === -1 && !ALLOW_FREE_DUNGEON_UNLOCK) {
+  if (!hero || !isRunTrulyDone(state, runId)) {
     console.log(
-      `[QtGame:DungeonSkipped] No dungeon run executed (index=${targetIndex} locked).`,
+      `[QtGame:CompleteBlocked] Run id=${runId} is not truly done (still active or unresolved).`,
     );
-    return { crawled: false, state };
-  }
-
-  const cooldownSec = getDungeonCooldownSec(state);
-  if (cooldownSec > 0) {
-    console.log(
-      `[QtGame:DungeonSkipped] No dungeon run executed (cooldown=${cooldownSec}s remaining).`,
-    );
-    return { crawled: false, state };
-  }
-
-  const floor = resolveDungeonFloor(state, targetIndex);
-  const reqLevel = getFloorMinLevel(floor);
-  if (level < reqLevel) {
-    console.log(
-      `[QtGame:DungeonSkipped] No dungeon run executed (index=${targetIndex} floor=${floor} requires level>=${reqLevel}, current=${level}).`,
-    );
-    return { crawled: false, state };
+    return currentVersion;
   }
 
   try {
-    const estEnemyLevel =
-      typeof currentDepth === 'number'
-        ? estimateDungeonEnemyLevel(targetIndex, currentDepth)
-        : undefined;
-    console.log(
-      `[QtGame:Dungeon] Crawling lowest-enemy free index=${targetIndex} (${DUNGEON_NAMES[targetIndex] ?? '?'}) floor=${floor} estEnemyLvl=${estEnemyLevel ?? '?'} paid=${DUNGEON_PAID}...`,
-    );
-    const res = await postGameAction(hero, version, {
-      type: 'crawl',
-      index: targetIndex,
-      floor,
-      paid: DUNGEON_PAID,
-    });
-    console.log('[QtGame:DungeonCrawlResult]', {
-      version: res.version,
-      level: res.game?.level,
-      gold: res.game?.gold,
-      depths: res.game?.depths,
+    console.log(`[QtGame:Action] Completing (return) run id=${runId}...`);
+    const completeRes = (await postGameAction(hero, currentVersion, {
+      type: 'complete',
+      id: runId,
+    })) as GameStateResponse;
+
+    console.log('[QtGame:CompleteResult]', {
+      version: completeRes?.version,
+      jobsCount: completeRes?.jobs?.length ?? 0,
+      runId: completeRes?.game?.run?.id ?? null,
     });
 
-    const nextVersion = typeof res.version === 'number' ? res.version : version + 1;
-    if (ENABLE_DUNGEON_RETURN) {
-      const retRes = await postGameAction(hero, nextVersion, {
-        type: DUNGEON_RETURN_TYPE,
-        index: targetIndex,
-      });
-      console.log('[QtGame:DungeonReturnResult]', {
-        version: retRes.version,
-        level: retRes.game?.level,
-        gold: retRes.game?.gold,
-        depths: retRes.game?.depths,
-      });
-    }
-
-    const refreshed = await fetchGameState();
-    logState(refreshed);
-    return { crawled: true, state: refreshed };
+    return typeof completeRes?.version === 'number' ? completeRes.version : currentVersion + 1;
   } catch (err) {
-    console.warn(
-      '[QtGame:DungeonSkipped] No dungeon run executed:',
-      err instanceof Error ? err.message : String(err),
-    );
-    return { crawled: false, state };
+    console.warn('[QtGame:CompleteSkipped]', err instanceof Error ? err.message : String(err));
+    return currentVersion;
   }
 }
 
-async function resolveAndCompleteTavernRun(
-  state: GameStateResponse,
+async function resolveWithRetry(
   hero: string,
-  initialRun: ActiveRun,
+  initialVersion: number,
+  runId: number,
 ): Promise<GameStateResponse> {
-  let currentState = state;
-  let run: ActiveRun | null = initialRun;
+  let version = initialVersion;
+  let lastErr: unknown;
 
-  if (run && isDungeonRun(run)) {
-    console.log(
-      `[QtGame:DungeonRunActive] id=${run.id} title="${getRunTitle(run) ?? ''}" resolved=${Boolean(run.resolved)}; skipping tavern resolve/complete.`,
-    );
-    return currentState;
-  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      console.log(`[QtGame:Action] Resolving run id=${runId} (attempt ${attempt})...`);
+      const resolveRes = (await postGameAction(hero, version, {
+        type: 'resolve',
+        id: runId,
+      })) as GameStateResponse;
 
-  const timeLeft = getRunTimeLeftSec(currentState, run);
-  if (timeLeft > 0) {
-    const waitSec = timeLeft + WAIT_BUFFER_SEC;
-    if (waitSec > MAX_WAIT_SEC) {
-      console.log(
-        `[QtGame:SkipWait] runId=${run.id} needs ${waitSec}s > maxWait=${MAX_WAIT_SEC}s.`,
-      );
-      return currentState;
-    }
-    console.log(`[QtGame:WaitPlan] active runId=${run.id} waiting ${waitSec}s...`);
-    await sleep(waitSec * 1000);
-    currentState = await fetchGameState();
-    logState(currentState);
-    run = currentState.game?.report?.run ?? null;
-  }
-
-  if (run && isDungeonRun(run)) {
-    console.log(
-      `[QtGame:DungeonRunActive] id=${run.id} title="${getRunTitle(run) ?? ''}" resolved=${Boolean(run.resolved)}; skipping tavern resolve/complete.`,
-    );
-    return currentState;
-  }
-
-  if (run && !run.resolved && typeof currentState.version === 'number') {
-    console.log(`[QtGame:Action] Resolving run id=${run.id}...`);
-    const res = await postGameAction(hero, currentState.version, { type: 'resolve' });
-    console.log('[QtGame:ResolveResult]', {
-      version: res.version,
-      wins: res.game?.wins,
-      gold: res.game?.gold,
-    });
-    currentState = await fetchGameState();
-    logState(currentState);
-    run = currentState.game?.report?.run ?? null;
-  }
-
-  if (
-    run &&
-    !isDungeonRun(run) &&
-    run.resolved &&
-    ENABLE_COMPLETE &&
-    typeof currentState.version === 'number'
-  ) {
-    for (let i = 1; i <= JOB_POLL_ATTEMPTS; i++) {
-      if ((currentState.jobs?.length ?? 0) > 0) break;
-      console.log(
-        `[QtGame:JobPoll] Waiting ${JOB_POLL_INTERVAL_MS}ms for new jobs (${i}/${JOB_POLL_ATTEMPTS})...`,
-      );
-      await sleep(JOB_POLL_INTERVAL_MS);
-      currentState = await fetchGameState();
-    }
-    if ((currentState.jobs?.length ?? 0) === 0 && typeof currentState.version === 'number') {
-      console.log(`[QtGame:Action] Completing (return) run id=${run.id}...`);
-      const compRes = await postGameAction(hero, currentState.version, { type: 'complete' });
-      console.log('[QtGame:CompleteResult]', {
-        version: compRes.version,
-        jobsCount: compRes.jobs?.length ?? 0,
+      console.log('[QtGame:ResolveResult]', {
+        version: resolveRes?.version,
+        wins: resolveRes?.game?.wins,
+        xp: resolveRes?.game?.xp,
+        gold: resolveRes?.game?.gold,
       });
-      currentState = await fetchGameState();
-      logState(currentState);
+      return resolveRes;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await sleep(3500);
+        const fresh = await fetchGameState();
+        if (typeof fresh.version === 'number') version = fresh.version;
+      }
     }
   }
 
-  return currentState;
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
-async function startAndMaybeWaitQuest(state: GameStateResponse): Promise<void> {
-  const hero = state.world?.me;
-  const version = state.version;
-  if (!hero || typeof version !== 'number') return;
+async function handlePostResolveJobs(
+  state: GameStateResponse,
+  runId: number,
+  fallbackVersion: number,
+): Promise<GameStateResponse> {
+  let current = await pollJobsAfterResolve(state);
 
-  const currentEnergy = state.game?.energy ?? 0;
-  if (currentEnergy < MIN_ENERGY_FOR_JOB) {
-    console.log(
-      `[QtGame:QuestSkip] energy=${currentEnergy.toFixed(2)} < ${MIN_ENERGY_FOR_JOB}.`,
-    );
-    return;
+  if (isRunTrulyDone(current, runId) && (current.jobs ?? []).length === 0) {
+    await tryCompleteRun(current, runId, fallbackVersion);
+    current = await fetchGameState();
+    logState(current);
   }
 
-  const jobs = state.jobs ?? [];
-  const best = pickBestJob(jobs);
-  if (!best) {
-    console.log('[QtGame:QuestSkip] No tavern jobs available.');
-    return;
-  }
-
-  const jobSet = state.game?.jobs ?? 0;
-  console.log(
-    `[QtGame:Action] Starting job slot=${best.slot} set=${jobSet} (${best.job.title})...`,
-  );
-  const startRes = await postGameAction(hero, version, {
-    type: 'start',
-    slot: best.slot,
-    set: jobSet,
-  });
-  const startedRun = startRes.game?.report?.run ?? null;
-  console.log('[QtGame:StartResult]', {
-    version: startRes.version,
-    runId: startedRun?.id ?? null,
-    resolved: Boolean(startedRun?.resolved),
-    wins: startRes.game?.wins,
-  });
-
-  if (!WAIT_AFTER_START) return;
-
-  const missionSec = Number(best.job.sec ?? best.job.duration ?? 0);
-  const totalWaitSec = missionSec + WAIT_BUFFER_SEC;
-  if (missionSec <= 0 || totalWaitSec > MAX_WAIT_SEC) {
-    console.log(
-      `[QtGame:WaitPlan] skip post-start wait (total=${totalWaitSec}s > maxWait=${MAX_WAIT_SEC}s).`,
-    );
-    return;
-  }
-
-  console.log(`[QtGame:WaitPlan] waiting ${totalWaitSec}s for quest...`);
-  await sleep(totalWaitSec * 1000);
-
-  const refreshed = await fetchGameState();
-  logState(refreshed);
-  const run = refreshed.game?.report?.run ?? null;
-  if (run) {
-    await resolveAndCompleteTavernRun(refreshed, hero, run);
-  }
+  return current;
 }
 
 async function main(): Promise<void> {
-  if (!COOKIE) throw new Error('Missing QTGAME_COOKIE environment variable.');
+  if (!COOKIE) {
+    throw new Error('Missing QTGAME_COOKIE environment variable.');
+  }
 
   console.log('[QtGame:Config]', {
     enableActions: ENABLE_ACTIONS,
     enableComplete: ENABLE_COMPLETE,
     ignoreHumanDue: IGNORE_HUMAN_DUE,
-    ignoreStaleDungeonRun: IGNORE_STALE_DUNGEON_RUN,
-    dungeonFirst: DUNGEON_FIRST,
-    minEnergyForJob: MIN_ENERGY_FOR_JOB,
-    dungeonPaid: DUNGEON_PAID,
-    allowFreeDungeonUnlock: ALLOW_FREE_DUNGEON_UNLOCK,
-    enableDungeonReturn: ENABLE_DUNGEON_RETURN,
+    maxWaitSec: MAX_WAIT_SEC,
+    waitBufferSec: WAIT_BUFFER_SEC,
+    waitAfterStart: WAIT_AFTER_START,
+    jobPollAttempts: JOB_POLL_ATTEMPTS,
+    jobPollIntervalMs: JOB_POLL_INTERVAL_MS,
   });
 
   let state = await fetchGameState();
   logState(state);
 
-  if (state.human?.due && !IGNORE_HUMAN_DUE) {
-    console.warn('[QtGame:Stop] human.due is true and IGNORE_HUMAN_DUE=false.');
-    console.log('[QtGame:DungeonSkipped] No dungeon run executed (human.due).');
-    return;
-  }
-
   if (!ENABLE_ACTIONS) {
-    console.log('[QtGame:ReadOnly] ENABLE_ACTIONS=false; exiting.');
-    console.log('[QtGame:DungeonSkipped] No dungeon run executed (read-only mode).');
+    console.log('[QtGame:Actions] Disabled (set QTGAME_ENABLE_ACTIONS=true to enable).');
     return;
   }
 
-  const hero = state.world?.me;
-  if (!hero || typeof state.version !== 'number') {
-    throw new Error('Missing hero id or version in game state.');
-  }
-
-  // Step 1: Jika ada run aktif, selesaikan dulu (skip kalau itu dungeon run)
-  const activeRun = state.game?.report?.run ?? null;
-  let hasBlockingRun = false;
-
-  if (activeRun) {
-    state = await resolveAndCompleteTavernRun(state, hero, activeRun);
-    const remainingRun = state.game?.report?.run ?? null;
-    if (remainingRun) {
-      const isStaleDungeon =
-        isDungeonRun(remainingRun) &&
-        !remainingRun.resolved &&
-        getRunTimeLeftSec(state, remainingRun) === 0;
-
-      if (IGNORE_STALE_DUNGEON_RUN && isStaleDungeon) {
-        console.warn(
-          `[QtGame:StaleDungeonRun] Ignoring id=${remainingRun.id} for tavern resolve; checking free dungeon.`,
-        );
-      } else {
-        hasBlockingRun = true;
-      }
-    }
-  }
-
-  if (hasBlockingRun) {
-    console.log('[QtGame:DungeonSkipped] No dungeon run executed (active/blocking run present).');
+  if (!canProceedWithHumanFlag(state)) {
+    console.log('[QtGame:Actions] Skipped because human.due is true.');
     return;
   }
 
-  // Step 2: Cek dungeon gratis dengan estimasi level musuh paling rendah dulu
-  let dungeonExecuted = false;
-  if (DUNGEON_FIRST) {
-    const d = await tryFreeDungeon(state);
-    state = d.state;
-    dungeonExecuted = d.crawled;
-    const postDungeonRun = state.game?.report?.run ?? null;
-    if (postDungeonRun && postDungeonRun.id !== activeRun?.id) {
-      console.log('[QtGame:DungeonPending] New run after crawl; deferring quest to next cycle.');
+  let run = state.game?.run;
+  let timeLeftSec = getTimeLeftSec(state);
+
+  if (run?.id !== undefined && !run.resolved && timeLeftSec === 0 && run.job?.title) {
+    const matchedJob = (state.jobs ?? []).find((j) => j.title === run?.job?.title);
+    const jobSec = matchedJob?.costSeconds ?? matchedJob?.seconds ?? 0;
+    if (jobSec > 0) timeLeftSec = jobSec;
+  }
+
+  if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
+    const safeBuffer = Math.max(0, WAIT_BUFFER_SEC);
+    const totalWaitSec = timeLeftSec + safeBuffer;
+
+    console.log(
+      `[QtGame:WaitPlan] phase=pre-resolve runId=${run.id} mission=${timeLeftSec}s buffer=${safeBuffer}s total=${totalWaitSec}s (${formatDuration(totalWaitSec)}) maxWait=${MAX_WAIT_SEC}s`,
+    );
+
+    if (totalWaitSec > MAX_WAIT_SEC) {
+      console.log(
+        `[QtGame:Actions] Run id=${run.id} needs ${formatDuration(totalWaitSec)} (> MAX_WAIT_SEC=${MAX_WAIT_SEC}s). Exiting.`,
+      );
       return;
     }
+
+    await sleep(totalWaitSec * 1000);
+
+    state = await fetchGameState();
+    logState(state);
+    run = state.game?.run;
+    timeLeftSec = getTimeLeftSec(state);
+
+    if (run?.id !== undefined && !run.resolved && timeLeftSec > 0) {
+      await sleep(Math.min(timeLeftSec + 5, 15) * 1000);
+      state = await fetchGameState();
+      logState(state);
+      run = state.game?.run;
+      timeLeftSec = getTimeLeftSec(state);
+    }
   }
 
-  if (!dungeonExecuted) {
-    console.log('[QtGame:DungeonSkipped] No dungeon run executed in this cycle.');
+  if (run?.id !== undefined && !run.resolved && timeLeftSec === 0) {
+    if (!state.world?.me || typeof state.version !== 'number') {
+      throw new Error('Missing hero or version for resolve.');
+    }
+
+    const resolveRes = await resolveWithRetry(state.world.me, state.version, run.id);
+    const versionAfterResolve =
+      typeof resolveRes?.version === 'number' ? resolveRes.version : state.version + 1;
+
+    state = await fetchGameState();
+    logState(state);
+
+    if (!canProceedWithHumanFlag(state)) {
+      console.log('[QtGame:Actions] Stopped after resolve because human.due is true.');
+      return;
+    }
+
+    const afterResolveRun = state.game?.run;
+    if (afterResolveRun?.id !== undefined && isRunTrulyDone(state, afterResolveRun.id)) {
+      state = await handlePostResolveJobs(state, afterResolveRun.id, versionAfterResolve);
+    }
+  } else if (
+    run?.id !== undefined &&
+    isRunTrulyDone(state, run.id) &&
+    (state.jobs ?? []).length === 0
+  ) {
+    state = await handlePostResolveJobs(state, run.id, state.version ?? 0);
   }
 
-  // Step 3: Dungeon sedang cooldown / tidak siap -> langsung lanjut Quest / Tavern
-  try {
-    await startAndMaybeWaitQuest(state);
-  } catch (err) {
-    console.warn('[QtGame:QuestSkip]', err instanceof Error ? err.message : String(err));
+  const latestRun = state.game?.run;
+  const canStartJob = !latestRun || Boolean(latestRun.resolved);
+  if (!canStartJob) {
+    console.log('[QtGame:Actions] Active run still in progress.');
+    return;
   }
+
+  const jobs = state.jobs ?? [];
+  const picked = pickBestJobSlot(jobs);
+  const slot = picked.slot;
+  const jobSet = typeof state.game?.jobs === 'number' ? state.game.jobs : latestRun?.id;
+
+  if (
+    slot >= 0 &&
+    typeof jobSet === 'number' &&
+    state.world?.me &&
+    typeof state.version === 'number'
+  ) {
+    const pickedJob = jobs[slot];
+    console.log(
+      `[QtGame:Action] Starting job slot=${slot} set=${jobSet} (${pickedJob?.title ?? 'unknown'}) reason=${picked.reason}...`,
+    );
+    const startRes = (await postGameAction(state.world.me, state.version, {
+      type: 'start',
+      slot,
+      set: jobSet,
+    })) as GameStateResponse;
+
+    console.log('[QtGame:StartResult]', {
+      version: startRes?.version,
+      runId: startRes?.game?.run?.id,
+      resolved: startRes?.game?.run?.resolved,
+      wins: startRes?.game?.wins,
+    });
+
+    if (!WAIT_AFTER_START) return;
+
+    const startedRun = startRes?.game?.run;
+    let missionSec = getTimeLeftSec(startRes);
+    if (missionSec === 0) {
+      missionSec = pickedJob?.costSeconds ?? pickedJob?.seconds ?? 0;
+    }
+    if (missionSec <= 0) return;
+
+    const safeBuffer = Math.max(0, WAIT_BUFFER_SEC);
+    const totalWaitSec = missionSec + safeBuffer;
+
+    console.log(
+      `[QtGame:WaitPlan] phase=post-start runId=${startedRun?.id ?? 'unknown'} mission=${missionSec}s buffer=${safeBuffer}s total=${totalWaitSec}s (${formatDuration(totalWaitSec)}) maxWait=${MAX_WAIT_SEC}s`,
+    );
+
+    if (totalWaitSec > MAX_WAIT_SEC) {
+      console.log(
+        `[QtGame:PostStartWaitSkipped] need=${formatDuration(totalWaitSec)} > MAX_WAIT_SEC=${MAX_WAIT_SEC}s.`,
+      );
+      return;
+    }
+
+    await sleep(totalWaitSec * 1000);
+
+    state = await fetchGameState();
+    logState(state);
+
+    const postRun = state.game?.run;
+    const postTimeLeft = getTimeLeftSec(state);
+    if (
+      postRun?.id !== undefined &&
+      !postRun.resolved &&
+      postTimeLeft === 0 &&
+      state.world?.me &&
+      typeof state.version === 'number'
+    ) {
+      const resolveRes = await resolveWithRetry(state.world.me, state.version, postRun.id);
+      const versionAfterResolve =
+        typeof resolveRes?.version === 'number' ? resolveRes.version : state.version + 1;
+
+      state = await fetchGameState();
+      logState(state);
+
+      await handlePostResolveJobs(state, postRun.id, versionAfterResolve);
+    } else if (
+      postRun?.id !== undefined &&
+      isRunTrulyDone(state, postRun.id) &&
+      (state.jobs ?? []).length === 0
+    ) {
+      await handlePostResolveJobs(state, postRun.id, state.version ?? 0);
+    }
+    return;
+  }
+
+  console.log('[QtGame:Actions] No pending actions.');
 }
 
-main().catch((err) => {
-  console.error('[QtGame:Error]', err instanceof Error ? err.message : err);
-  process.exit(1);
+void main().catch((err) => {
+  console.error('[QtGame:Error]', err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
 });
