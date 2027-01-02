@@ -23,7 +23,7 @@ const JOB_POLL_INTERVAL_MS = Number(process.env.QTGAME_JOB_POLL_INTERVAL_MS ?? '
 // Prioritas: Dungeon gratis dulu (meski energi belum habis), lalu lanjut Quest/Tavern
 const DUNGEON_FIRST = true;
 const MIN_ENERGY_FOR_JOB = 1; // ambang minimal untuk mulai quest tavern
-const DUNGEON_INDEX = 0;
+const DUNGEON_INDEX_FALLBACK = 0;
 const DUNGEON_FLOOR_FALLBACK = 1;
 const DUNGEON_PAID = false; // dikunci gratis (tanpa bayar koin/gold)
 const ALLOW_FREE_DUNGEON_UNLOCK = false; // dikunci mati agar tidak memotong gold/koin
@@ -31,9 +31,17 @@ const DUNGEON_MIN_LEVEL = 0;
 const ENABLE_DUNGEON_RETURN = false; // tidak ada request POST Return terdeteksi di Network tab
 const DUNGEON_RETURN_TYPE = 'return';
 
-// Batas minimal level per floor (jangan masuk kalau level kurang)
+// Batas minimal level karakter per floor (opsional, jangan masuk kalau level kurang)
 const FLOOR_MIN_LEVELS: Record<number, number> = {
   3: 20,
+};
+
+const DUNGEON_NAMES: Record<number, string> = {
+  0: 'Crumb Catacombs',
+  1: 'Gullrock Mine',
+  2: 'The Sunken Keep',
+  3: 'Witchlight Fen',
+  4: 'Cinder Peak',
 };
 
 interface JobOption {
@@ -173,6 +181,49 @@ function getDungeonCooldownSec(state: GameStateResponse): number {
   return Math.max(0, Math.ceil((normalizeEpochMs(rawAt) - nowMs) / 1000));
 }
 
+// Perkiraan level musuh di floor = depth + 1
+// Titik referensi dari screenshot:
+// - Index 1 (Gullrock Mine): Floor 4 = Level 64
+// - Index 2 (The Sunken Keep): Floor 2 = Level 69
+function estimateDungeonEnemyLevel(index: number, depth: number): number {
+  const floor = depth + 1;
+
+  if (index === 1 && floor === 4) return 64;
+  if (index === 2 && floor === 2) return 69;
+
+  // Sesuaikan angka dasar ini kalau sudah melihat level Crumb Catacombs & Witchlight Fen di UI
+  const estimatedBaseByIndex: Record<number, number> = {
+    0: 45, // Crumb Catacombs
+    1: 61, // Gullrock Mine
+    2: 68, // The Sunken Keep
+    3: 80, // Witchlight Fen
+    4: 95, // Cinder Peak (terkunci)
+  };
+
+  const base = estimatedBaseByIndex[index] ?? 50 + index * 10;
+  return base + (floor - 1);
+}
+
+// Pilih dungeon yang sudah terbuka (depth >= 0) dengan perkiraan level musuh paling rendah
+function pickLowestEnemyLevelDungeonIndex(state: GameStateResponse): number | null {
+  const depths = state.game?.depths;
+  if (!Array.isArray(depths) || depths.length === 0) return DUNGEON_INDEX_FALLBACK;
+
+  const unlocked = depths
+    .map((depth, index) => ({
+      index,
+      depth,
+      floor: depth + 1,
+      estLevel: estimateDungeonEnemyLevel(index, depth),
+    }))
+    .filter((d) => typeof d.depth === 'number' && d.depth >= 0);
+
+  if (unlocked.length === 0) return null;
+
+  unlocked.sort((a, b) => a.estLevel - b.estLevel || a.floor - b.floor || a.index - b.index);
+  return unlocked[0].index;
+}
+
 function resolveDungeonFloor(state: GameStateResponse, index: number): number {
   const depthVal = state.game?.depths?.[index];
   if (typeof depthVal === 'number' && depthVal >= 0) {
@@ -202,6 +253,10 @@ function getRunTitle(run: ActiveRun | null): string | undefined {
 function logState(state: GameStateResponse): void {
   const run = state.game?.report?.run ?? null;
   const cdSec = getDungeonCooldownSec(state);
+  const nextDungeonIndex = pickLowestEnemyLevelDungeonIndex(state);
+  const nextDepth =
+    nextDungeonIndex !== null ? (state.game?.depths?.[nextDungeonIndex] ?? -1) : -1;
+
   console.log('[QtGame:State]', {
     hero: state.world?.me,
     version: state.version,
@@ -220,6 +275,15 @@ function logState(state: GameStateResponse): void {
     dungeonCooldownSec: cdSec,
     dungeonCooldownMin: Math.ceil(cdSec / 60),
     depths: state.game?.depths,
+    nextLowestDungeon:
+      nextDungeonIndex !== null && nextDepth >= 0
+        ? {
+            index: nextDungeonIndex,
+            name: DUNGEON_NAMES[nextDungeonIndex] ?? `Dungeon #${nextDungeonIndex}`,
+            floor: resolveDungeonFloor(state, nextDungeonIndex),
+            estEnemyLevel: estimateDungeonEnemyLevel(nextDungeonIndex, nextDepth),
+          }
+        : null,
     run: run
       ? {
           id: run.id,
@@ -258,9 +322,15 @@ async function tryFreeDungeon(state: GameStateResponse): Promise<{
 
   if (!hero || typeof version !== 'number') return { crawled: false, state };
 
-  const currentDepth = state.game?.depths?.[DUNGEON_INDEX];
+  const targetIndex = pickLowestEnemyLevelDungeonIndex(state);
+  if (targetIndex === null) {
+    console.log('[QtGame:DungeonSkip] No unlocked dungeon available.');
+    return { crawled: false, state };
+  }
+
+  const currentDepth = state.game?.depths?.[targetIndex];
   if (currentDepth === -1 && !ALLOW_FREE_DUNGEON_UNLOCK) {
-    console.log(`[QtGame:DungeonSkip] index=${DUNGEON_INDEX} locked (-1); skipping.`);
+    console.log(`[QtGame:DungeonSkip] index=${targetIndex} locked (-1); skipping.`);
     return { crawled: false, state };
   }
 
@@ -270,22 +340,26 @@ async function tryFreeDungeon(state: GameStateResponse): Promise<{
     return { crawled: false, state };
   }
 
-  const floor = resolveDungeonFloor(state, DUNGEON_INDEX);
+  const floor = resolveDungeonFloor(state, targetIndex);
   const reqLevel = getFloorMinLevel(floor);
   if (level < reqLevel) {
     console.log(
-      `[QtGame:DungeonSkip] floor=${floor} requires level>=${reqLevel}, current=${level}.`,
+      `[QtGame:DungeonSkip] index=${targetIndex} floor=${floor} requires level>=${reqLevel}, current=${level}.`,
     );
     return { crawled: false, state };
   }
 
   try {
+    const estEnemyLevel =
+      typeof currentDepth === 'number'
+        ? estimateDungeonEnemyLevel(targetIndex, currentDepth)
+        : undefined;
     console.log(
-      `[QtGame:Dungeon] Crawling free index=${DUNGEON_INDEX} floor=${floor} paid=${DUNGEON_PAID}...`,
+      `[QtGame:Dungeon] Crawling lowest-enemy free index=${targetIndex} (${DUNGEON_NAMES[targetIndex] ?? '?'}) floor=${floor} estEnemyLvl=${estEnemyLevel ?? '?'} paid=${DUNGEON_PAID}...`,
     );
     const res = await postGameAction(hero, version, {
       type: 'crawl',
-      index: DUNGEON_INDEX,
+      index: targetIndex,
       floor,
       paid: DUNGEON_PAID,
     });
@@ -300,7 +374,7 @@ async function tryFreeDungeon(state: GameStateResponse): Promise<{
     if (ENABLE_DUNGEON_RETURN) {
       const retRes = await postGameAction(hero, nextVersion, {
         type: DUNGEON_RETURN_TYPE,
-        index: DUNGEON_INDEX,
+        index: targetIndex,
       });
       console.log('[QtGame:DungeonReturnResult]', {
         version: retRes.version,
@@ -500,7 +574,7 @@ async function main(): Promise<void> {
     }
   }
 
-  // Step 2: Cek dungeon gratis dulu (meski energi belum habis)
+  // Step 2: Cek dungeon gratis dengan estimasi level musuh paling rendah dulu (meski energi belum habis)
   if (DUNGEON_FIRST) {
     const d = await tryFreeDungeon(state);
     state = d.state;
