@@ -28,7 +28,7 @@ const DUNGEON_FLOOR_FALLBACK = 1;
 const DUNGEON_PAID = false; // dikunci gratis (tanpa bayar koin/gold)
 const ALLOW_FREE_DUNGEON_UNLOCK = false; // dikunci mati agar tidak memotong gold/koin
 const DUNGEON_MIN_LEVEL = 0;
-const ENABLE_DUNGEON_RETURN = false; // aktifkan setelah payload Network tab terverifikasi
+const ENABLE_DUNGEON_RETURN = false; // tidak ada request POST Return terdeteksi di Network tab
 const DUNGEON_RETURN_TYPE = 'return';
 
 // Batas minimal level per floor (jangan masuk kalau level kurang)
@@ -193,6 +193,12 @@ function isDungeonRun(run: ActiveRun | null): boolean {
   return Boolean(job.enemy) || icon.startsWith('guardian-') || title.includes('·');
 }
 
+function getRunTitle(run: ActiveRun | null): string | undefined {
+  if (!run || !run.job || typeof run.job !== 'object') return undefined;
+  const title = (run.job as Record<string, unknown>).title;
+  return typeof title === 'string' ? title : undefined;
+}
+
 function logState(state: GameStateResponse): void {
   const run = state.game?.report?.run ?? null;
   const cdSec = getDungeonCooldownSec(state);
@@ -217,6 +223,7 @@ function logState(state: GameStateResponse): void {
     run: run
       ? {
           id: run.id,
+          title: getRunTitle(run),
           isDungeon: isDungeonRun(run),
           resolved: Boolean(run.resolved),
           timeLeftSec: getRunTimeLeftSec(state, run),
@@ -322,7 +329,7 @@ async function resolveAndCompleteTavernRun(
 
   if (run && isDungeonRun(run)) {
     console.log(
-      `[QtGame:DungeonRunActive] id=${run.id} resolved=${Boolean(run.resolved)}; skipping tavern resolve/complete.`,
+      `[QtGame:DungeonRunActive] id=${run.id} title="${getRunTitle(run) ?? ''}" resolved=${Boolean(run.resolved)}; skipping tavern resolve/complete.`,
     );
     return currentState;
   }
@@ -345,7 +352,7 @@ async function resolveAndCompleteTavernRun(
 
   if (run && isDungeonRun(run)) {
     console.log(
-      `[QtGame:DungeonRunActive] id=${run.id} resolved=${Boolean(run.resolved)}; skipping tavern resolve/complete.`,
+      `[QtGame:DungeonRunActive] id=${run.id} title="${getRunTitle(run) ?? ''}" resolved=${Boolean(run.resolved)}; skipping tavern resolve/complete.`,
     );
     return currentState;
   }
@@ -444,7 +451,7 @@ async function startAndMaybeWaitQuest(state: GameStateResponse): Promise<void> {
   console.log(`[QtGame:WaitPlan] waiting ${totalWaitSec}s for quest...`);
   await sleep(totalWaitSec * 1000);
 
-  let refreshed = await fetchGameState();
+  const refreshed = await fetchGameState();
   logState(refreshed);
   const run = refreshed.game?.report?.run ?? null;
   if (run) {
