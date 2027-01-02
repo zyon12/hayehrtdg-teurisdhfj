@@ -13,6 +13,7 @@ const parseBool = (value: string | undefined, fallback = false): boolean => {
 const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS, false);
 const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE, true);
 const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE, false);
+const IGNORE_STALE_DUNGEON_RUN = parseBool(process.env.QTGAME_IGNORE_STALE_DUNGEON_RUN, true);
 
 const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '240');
 const WAIT_BUFFER_SEC = Number(process.env.QTGAME_WAIT_BUFFER_SEC ?? '20');
@@ -540,6 +541,7 @@ async function main(): Promise<void> {
     enableActions: ENABLE_ACTIONS,
     enableComplete: ENABLE_COMPLETE,
     ignoreHumanDue: IGNORE_HUMAN_DUE,
+    ignoreStaleDungeonRun: IGNORE_STALE_DUNGEON_RUN,
     dungeonFirst: DUNGEON_FIRST,
     minEnergyForJob: MIN_ENERGY_FOR_JOB,
     dungeonPaid: DUNGEON_PAID,
@@ -567,19 +569,38 @@ async function main(): Promise<void> {
 
   // Step 1: Jika ada run aktif, selesaikan dulu (skip kalau itu dungeon run)
   const activeRun = state.game?.report?.run ?? null;
+  let hasBlockingRun = false;
+
   if (activeRun) {
     state = await resolveAndCompleteTavernRun(state, hero, activeRun);
-    if (state.game?.report?.run) {
-      return;
+    const remainingRun = state.game?.report?.run ?? null;
+    if (remainingRun) {
+      const isStaleDungeon =
+        isDungeonRun(remainingRun) &&
+        !remainingRun.resolved &&
+        getRunTimeLeftSec(state, remainingRun) === 0;
+
+      if (IGNORE_STALE_DUNGEON_RUN && isStaleDungeon) {
+        console.warn(
+          `[QtGame:StaleDungeonRun] Ignoring id=${remainingRun.id} for tavern resolve; checking free dungeon.`,
+        );
+      } else {
+        hasBlockingRun = true;
+      }
     }
+  }
+
+  if (hasBlockingRun) {
+    return;
   }
 
   // Step 2: Cek dungeon gratis dengan estimasi level musuh paling rendah dulu (meski energi belum habis)
   if (DUNGEON_FIRST) {
     const d = await tryFreeDungeon(state);
     state = d.state;
-    if (state.game?.report?.run) {
-      console.log('[QtGame:DungeonPending] Active run after crawl; deferring quest to next cycle.');
+    const postDungeonRun = state.game?.report?.run ?? null;
+    if (postDungeonRun && postDungeonRun.id !== activeRun?.id) {
+      console.log('[QtGame:DungeonPending] New run after crawl; deferring quest to next cycle.');
       return;
     }
   }
