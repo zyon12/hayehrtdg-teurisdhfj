@@ -13,7 +13,7 @@ const parseBool = (value: string | undefined, fallback = false): boolean => {
 const ENABLE_ACTIONS = parseBool(process.env.QTGAME_ENABLE_ACTIONS, false);
 const ENABLE_COMPLETE = parseBool(process.env.QTGAME_ENABLE_COMPLETE, true);
 const IGNORE_HUMAN_DUE = parseBool(process.env.QTGAME_IGNORE_HUMAN_DUE, false);
-const IGNORE_STALE_DUNGEON_RUN = parseBool(process.env.QTGAME_IGNORE_STALE_DUNGEON_RUN, true);
+const IGNORE_STALE_DUNGEON_RUN = parseBool(process.env.QTGAME_IGNORE_STALE_DUNGEON_RUN, false);
 
 const MAX_WAIT_SEC = Number(process.env.QTGAME_MAX_WAIT_SEC ?? '240');
 const WAIT_BUFFER_SEC = Number(process.env.QTGAME_WAIT_BUFFER_SEC ?? '20');
@@ -192,7 +192,6 @@ function estimateDungeonEnemyLevel(index: number, depth: number): number {
   if (index === 1 && floor === 4) return 64;
   if (index === 2 && floor === 2) return 69;
 
-  // Sesuaikan angka dasar ini kalau sudah melihat level Crumb Catacombs & Witchlight Fen di UI
   const estimatedBaseByIndex: Record<number, number> = {
     0: 45, // Crumb Catacombs
     1: 61, // Gullrock Mine
@@ -321,23 +320,30 @@ async function tryFreeDungeon(state: GameStateResponse): Promise<{
   const version = state.version;
   const level = state.game?.level ?? 0;
 
-  if (!hero || typeof version !== 'number') return { crawled: false, state };
+  if (!hero || typeof version !== 'number') {
+    console.log('[QtGame:DungeonSkipped] No dungeon run executed (missing hero/version).');
+    return { crawled: false, state };
+  }
 
   const targetIndex = pickLowestEnemyLevelDungeonIndex(state);
   if (targetIndex === null) {
-    console.log('[QtGame:DungeonSkip] No unlocked dungeon available.');
+    console.log('[QtGame:DungeonSkipped] No dungeon run executed (no unlocked dungeon).');
     return { crawled: false, state };
   }
 
   const currentDepth = state.game?.depths?.[targetIndex];
   if (currentDepth === -1 && !ALLOW_FREE_DUNGEON_UNLOCK) {
-    console.log(`[QtGame:DungeonSkip] index=${targetIndex} locked (-1); skipping.`);
+    console.log(
+      `[QtGame:DungeonSkipped] No dungeon run executed (index=${targetIndex} locked).`,
+    );
     return { crawled: false, state };
   }
 
   const cooldownSec = getDungeonCooldownSec(state);
   if (cooldownSec > 0) {
-    console.log(`[QtGame:DungeonSkip] cooldown=${cooldownSec}s remaining.`);
+    console.log(
+      `[QtGame:DungeonSkipped] No dungeon run executed (cooldown=${cooldownSec}s remaining).`,
+    );
     return { crawled: false, state };
   }
 
@@ -345,7 +351,7 @@ async function tryFreeDungeon(state: GameStateResponse): Promise<{
   const reqLevel = getFloorMinLevel(floor);
   if (level < reqLevel) {
     console.log(
-      `[QtGame:DungeonSkip] index=${targetIndex} floor=${floor} requires level>=${reqLevel}, current=${level}.`,
+      `[QtGame:DungeonSkipped] No dungeon run executed (index=${targetIndex} floor=${floor} requires level>=${reqLevel}, current=${level}).`,
     );
     return { crawled: false, state };
   }
@@ -389,7 +395,10 @@ async function tryFreeDungeon(state: GameStateResponse): Promise<{
     logState(refreshed);
     return { crawled: true, state: refreshed };
   } catch (err) {
-    console.warn('[QtGame:DungeonSkip]', err instanceof Error ? err.message : String(err));
+    console.warn(
+      '[QtGame:DungeonSkipped] No dungeon run executed:',
+      err instanceof Error ? err.message : String(err),
+    );
     return { crawled: false, state };
   }
 }
@@ -554,11 +563,13 @@ async function main(): Promise<void> {
 
   if (state.human?.due && !IGNORE_HUMAN_DUE) {
     console.warn('[QtGame:Stop] human.due is true and IGNORE_HUMAN_DUE=false.');
+    console.log('[QtGame:DungeonSkipped] No dungeon run executed (human.due).');
     return;
   }
 
   if (!ENABLE_ACTIONS) {
     console.log('[QtGame:ReadOnly] ENABLE_ACTIONS=false; exiting.');
+    console.log('[QtGame:DungeonSkipped] No dungeon run executed (read-only mode).');
     return;
   }
 
@@ -591,13 +602,16 @@ async function main(): Promise<void> {
   }
 
   if (hasBlockingRun) {
+    console.log('[QtGame:DungeonSkipped] No dungeon run executed (active/blocking run present).');
     return;
   }
 
-  // Step 2: Cek dungeon gratis dengan estimasi level musuh paling rendah dulu (meski energi belum habis)
+  // Step 2: Cek dungeon gratis dengan estimasi level musuh paling rendah dulu
+  let dungeonExecuted = false;
   if (DUNGEON_FIRST) {
     const d = await tryFreeDungeon(state);
     state = d.state;
+    dungeonExecuted = d.crawled;
     const postDungeonRun = state.game?.report?.run ?? null;
     if (postDungeonRun && postDungeonRun.id !== activeRun?.id) {
       console.log('[QtGame:DungeonPending] New run after crawl; deferring quest to next cycle.');
@@ -605,8 +619,16 @@ async function main(): Promise<void> {
     }
   }
 
+  if (!dungeonExecuted) {
+    console.log('[QtGame:DungeonSkipped] No dungeon run executed in this cycle.');
+  }
+
   // Step 3: Dungeon sedang cooldown / tidak siap -> langsung lanjut Quest / Tavern
-  await startAndMaybeWaitQuest(state);
+  try {
+    await startAndMaybeWaitQuest(state);
+  } catch (err) {
+    console.warn('[QtGame:QuestSkip]', err instanceof Error ? err.message : String(err));
+  }
 }
 
 main().catch((err) => {
